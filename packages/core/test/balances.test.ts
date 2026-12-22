@@ -48,6 +48,8 @@ const recorded = (...facts: NewMovement[]): Movement[] =>
     id: `m${i}`,
     seq: i + 1,
     revision: 1,
+    counterAmount: f.counterAmount ?? null,
+    origin: f.origin ?? null,
     counterparty: null,
     muxedId: null,
     memo: null,
