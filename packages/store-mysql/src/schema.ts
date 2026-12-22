@@ -154,6 +154,7 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
        memo_text      BLOB,
        ledger         BIGINT NOT NULL CONSTRAINT movements_ledger_check CHECK (ledger >= 1),
        tx_hash        ${T},
+
        operation_id   ${T},
        occurred_at    ${TIME} NOT NULL,
        enrichment     ${T} NOT NULL CONSTRAINT movements_enrichment_check CHECK (enrichment IN ('complete', 'missing')),
@@ -943,10 +944,25 @@ export const MIGRATIONS: readonly ((s: string) => readonly string[])[] = [
            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'tenant charts are append-only';
          END IF;
        END`,
-  ],
-]
+   ],
+   // Counter-asset and origin fields recorded by newer Horizon normalizers.
+   (s) => [
+     `ALTER TABLE ${s}.movements
+        ADD COLUMN counter_asset ${T},
+        ADD COLUMN counter_decimals SMALLINT,
+        ADD COLUMN counter_amount ${MONEY},
+        ADD COLUMN origin_balance_id ${T},
+        ADD COLUMN origin_creator ${T},
+        ADD COLUMN origin_memo_type ${T},
+        ADD COLUMN origin_memo_value ${T},
+        ADD COLUMN origin_memo_text BLOB,
+        ADD COLUMN origin_tx_hash ${T},
+        ADD COLUMN origin_ledger BIGINT`,
+   ],
+ ]
 
 export const SCHEMA_LISTS = {
+
   movementKinds: CORE_MOVEMENT_KINDS,
   dispositions: CORE_DISPOSITIONS,
   expectationStatuses: CORE_EXPECTATION_STATUSES,

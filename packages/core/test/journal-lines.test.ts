@@ -40,6 +40,8 @@ function movement(over: Partial<Movement> = {}): Movement {
     direction: 'credit',
     kind: 'transfer',
     amount: usdc('10'),
+    counterAmount: null,
+    origin: null,
     counterparty: null,
     muxedId: null,
     memo: null,

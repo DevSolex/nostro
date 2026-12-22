@@ -174,7 +174,7 @@ function decideSingleMemo(
   const strategies = options.strategies ?? DEFAULT_STRATEGIES
   const threshold = options.threshold ?? 0.7
   const margin = options.margin ?? 0.15
-  const totalConsidered = considered ?? candidates.length
+  const totalConsidered = candidates.length
 
   if (movement.kind === 'fee') {
     return { outcome: 'ignore', reason: 'network fee: posted to expense, never matched' }
@@ -203,6 +203,24 @@ function decideSingleMemo(
     .filter((s) => s.score > 0)
     .sort(rank)
   const evidence: Json = { candidates: scored.slice(0, 10).map(describe) }
+
+  const counter = movement.counterAmount
+  if (counter !== null) {
+    const counterCandidate = candidates.find((c) => c.remaining.asset === counter.asset)
+    if (counterCandidate !== undefined && counterCandidate.remaining.asset !== movement.amount.asset) {
+      const sent = movement.direction === 'credit' ? 'customer sent' : 'recipient received'
+      return {
+        outcome: 'exception',
+        code: 'WRONG_ASSET',
+        expectationId: counterCandidate.expectation.id,
+        amount: movement.amount,
+        detail:
+          `Paid in ${movement.amount.asset} (${sent} ${counter.toString()} ${counter.asset}), ` +
+          `but ${counterCandidate.expectation.reference} is owed in ${counterCandidate.remaining.asset}.`,
+        evidence,
+      }
+    }
+  }
 
   const [first, second] = scored
   let top = first

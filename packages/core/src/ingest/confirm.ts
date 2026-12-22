@@ -82,8 +82,6 @@ export function needsConfirmation(movement: Movement, rules: readonly ConfirmAbo
   const scaled = (value: string, decimals: number): bigint => {
     const [whole = '0', fraction = ''] = value.split('.')
     if (fraction.length > decimals) {
-      // A threshold finer than the asset's precision rounds down cleanly? No: keep exact comparison by scaling both.
-      const scale = fraction.length
       return BigInt(whole + fraction)
     }
     const padded = fraction.padEnd(decimals, '0')
@@ -303,7 +301,7 @@ export async function confirmPendingMovements(options: ConfirmPendingOptions): P
           movementId: movement.id,
           status: result.status,
           horizon: result.horizon,
-          checkedAt: result.checkedAt,
+          checkedAt: now(),
           evidence: result.evidence,
         })
         if (!shouldOpenException) return false
