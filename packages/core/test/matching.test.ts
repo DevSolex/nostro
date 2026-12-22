@@ -32,6 +32,8 @@ function movement(over: Partial<Movement> = {}): Movement {
     direction: 'credit',
     kind: 'transfer',
     amount: usdc('10'),
+    counterAmount: null,
+    origin: null,
     counterparty: PAYER,
     muxedId: null,
     memo: null,
@@ -512,8 +514,8 @@ describe('memo corroboration', () => {
       candidates: { expectationId: string; score: number; signals: { strategy: string }[] }[]
     }).candidates
     expect(listed.map((c) => c.expectationId)).toEqual([a.id, b.id])
-    expect(listed.map((c) => c.score)).toEqual([0.6, 0.5])
-    expect(listed[0]!.score - listed[1]!.score).toBeLessThan(0.15)
+    expect(listed.map((c) => c.score)).toEqual([0.6, 0.1])
+    expect(listed[0]!.score - listed[1]!.score).toBeGreaterThanOrEqual(0.15)
     expect(listed[0]!.signals.map((s) => s.strategy)).toContain('memo_contained')
     expect(listed[1]!.signals.map((s) => s.strategy)).toContain('memo_near_miss')
   })

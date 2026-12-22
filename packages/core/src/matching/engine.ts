@@ -204,6 +204,24 @@ function decideSingleMemo(
     .sort(rank)
   const evidence: Json = { candidates: scored.slice(0, 10).map(describe) }
 
+  const counter = movement.counterAmount
+  if (counter !== null) {
+    const counterCandidate = candidates.find((c) => c.remaining.asset === counter.asset)
+    if (counterCandidate !== undefined && counterCandidate.remaining.asset !== movement.amount.asset) {
+      const sent = movement.direction === 'credit' ? 'customer sent' : 'recipient received'
+      return {
+        outcome: 'exception',
+        code: 'WRONG_ASSET',
+        expectationId: counterCandidate.expectation.id,
+        amount: movement.amount,
+        detail:
+          `Paid in ${movement.amount.asset} (${sent} ${counter.toString()} ${counter.asset}), ` +
+          `but ${counterCandidate.expectation.reference} is owed in ${counterCandidate.remaining.asset}.`,
+        evidence,
+      }
+    }
+  }
+
   const [first, second] = scored
   let top = first
   if (top === undefined) {
