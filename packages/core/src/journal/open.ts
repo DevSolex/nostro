@@ -8,11 +8,18 @@ import { cursorAfterLedger } from '../sources/horizon/records.js'
 const OPENING_SOURCES = ['horizon', 'horizon-fees'] as const
 
 async function postOpeningEntry(tx: StoreTx, opening: AccountOpening, chart: ChartOfAccounts): Promise<void> {
+  const assignments = await tx.listAccountEntities({
+    tenantId: opening.tenantId,
+    network: opening.network,
+    account: opening.account,
+  })
+  const entityId = assignments[0]?.entityId ?? null
   const lines: NewJournalLine[] = []
   for (const balance of opening.balances) {
     lines.push(
       {
         account: cashAccount(chart.cash, opening.network, opening.account),
+        entityId,
         role: 'cash',
         side: 'debit',
         amount: balance.amount,
@@ -20,6 +27,7 @@ async function postOpeningEntry(tx: StoreTx, opening: AccountOpening, chart: Cha
       },
       {
         account: chart.opening_balance,
+        entityId,
         role: 'opening_balance',
         side: 'credit',
         amount: balance.amount,

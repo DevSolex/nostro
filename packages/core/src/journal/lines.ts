@@ -250,6 +250,14 @@ export interface PostingPlanOptions {
    * match.
    */
   readonly expectations?: ReadonlyMap<string, RuleExpectation>
+  /**
+   * Append-only account moves (`from` → `to`) observed for this tenant (#204).
+   * A slot first posted to `from` is followed to its latest destination when
+   * later adjustments are planned.
+   */
+  readonly accountMoves?: ReadonlyMap<string, string>
+  /** Entity attribution override for posted lines (e.g. entity-scoped moves). */
+  readonly entityId?: string | null
 }
 
 /** What a posting rule may see of an expectation. */
@@ -291,9 +299,13 @@ export function planPosting(
   for (const e of existing) for (const l of e.lines) posted.set(keyOf(l), { account: l.account, rule: l.rule ?? null })
 
   const pick = (l: DesiredLine): { account: string; rule: string | null } => {
-    // A slot keeps the account it was first posted to, and the rule that chose it.
+    // A slot keeps the account it was first posted to, and the rule that chose it,
+    // but follows any later account move (#204).
     const prior = posted.get(keyOf(l))
-    if (prior !== undefined) return prior
+    if (prior !== undefined) {
+      const moved = options.accountMoves?.get(prior.account)
+      return moved === undefined ? prior : { ...prior, account: moved }
+    }
 
     if (rules.length > 0) {
       const expectation = l.expectationId === null ? undefined : expectations.get(l.expectationId)
@@ -308,10 +320,14 @@ export function planPosting(
         expectationRef: expectation?.reference ?? null,
         expectationMetadata: expectation?.metadata ?? null,
       })
-      if (match !== null) return { account: match.account, rule: match.label }
+      if (match !== null) {
+        const moved = options.accountMoves?.get(match.account)
+        return { account: moved ?? match.account, rule: match.label }
+      }
     }
 
-    return { account: accountFor(chart, l.role, movement.network, movement.account), rule: null }
+    const target = accountFor(chart, l.role, movement.network, movement.account)
+    return { account: options.accountMoves?.get(target) ?? target, rule: null }
   }
 
   const lines: NewJournalLine[] = delta.map((l) => {
@@ -319,7 +335,7 @@ export function planPosting(
     return {
       account,
       rule,
-      entityId: movement.entityId ?? null,
+      entityId: options.entityId ?? movement.entityId ?? null,
       role: l.role,
       side: l.side,
       amount: l.amount,
