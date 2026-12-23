@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import mysql from 'mysql2/promise'
 import type { Pool, PoolConnection } from 'mysql2/promise'
 import type { ResultSetHeader, RowDataPacket } from 'mysql2'
@@ -56,7 +56,6 @@ import type {
   MovementConfirmationQuery,
   MovementConflict,
   MovementQuery,
-  AssetId,
   DiscoveryRule,
   NewDiscoveryRule,
   WalletLimit,
@@ -113,6 +112,7 @@ import {
   movementOrder,
   assertNoRemovalBlockers,
   validateRemoveTenantInput,
+  parseAsset,
 } from '@nostro-labs/nostro'
 import {
   refundParts,
@@ -3121,15 +3121,214 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
     }
   }
 
+  /**
+   * Probe trigger creation privileges before any DDL.
+   *
+   * On MySQL 8.0 with the binary log enabled, a user without SUPER or
+   * TRIGGER + log_bin_trust_function_creators = 1 gets ER_BINLOG_CREATE_ROUTINE_NEED_SUPER
+   * (errno 1419) when creating a trigger. We detect this early with a scratch table so
+   * the database is left untouched on failure.
+   */
+  private async probeTriggerPrivilege(conn: PoolConnection): Promise<void> {
+    const scratchSuffix = randomUUID().replaceAll('-', '').slice(0, 12)
+    const scratchTable = `__nostro_probe_${scratchSuffix}`
+    const scratchTrigger = `__nostro_probe_trig_${scratchSuffix}`
+    const sq = `\`${scratchTable}\``
+    const tq = `\`${scratchTrigger}\``
+    try {
+      await conn.query(`CREATE TEMPORARY TABLE ${this.s}.${sq} (id INT NOT NULL PRIMARY KEY)`)
+      try {
+        await conn.query(`CREATE TRIGGER ${this.s}.${tq} BEFORE INSERT ON ${this.s}.${sq}
+           FOR EACH ROW BEGIN END`)
+        await conn.query(`DROP TRIGGER IF EXISTS ${this.s}.${tq}`)
+      } catch (err: unknown) {
+        const errno = (err as { errno?: number }).errno
+        if (errno === 1419) {
+          throw new Error(
+            'MySQL cannot create triggers for this user. ' +
+            'Either grant the SUPER privilege, or set log_bin_trust_function_creators = 1 ' +
+            'and grant TRIGGER on the nostro database. ' +
+            'Example: GRANT TRIGGER ON `nostro`.* TO `nostro_user`@`%`; ' +
+            'SET GLOBAL log_bin_trust_function_creators = 1; ' +
+            'See https://dev.mysql.com/doc/refman/8.0/en/stored-programs-logging.html',
+          )
+        }
+        throw err
+      }
+    } finally {
+      await conn.query(`DROP TEMPORARY TABLE IF EXISTS ${this.s}.${sq}`).catch(() => undefined)
+    }
+  }
+
+  // ── Idempotent DDL helpers ───────────────────────────────────────────────
+  // Each checks information_schema before executing so a re-run after a stop
+  // skips already-applied statements instead of failing.
+
+  private async createIndex(conn: PoolConnection, table: string, indexName: string, definition: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?`,
+      [this.database, table, indexName],
+    )
+    if (Number(rows[0]?.n ?? 0) > 0) return
+    await conn.query(definition)
+  }
+
+  private async addColumn(conn: PoolConnection, table: string, columnName: string, definition: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+      [this.database, table, columnName],
+    )
+    if (Number(rows[0]?.n ?? 0) > 0) return
+    await conn.query(definition)
+  }
+
+  private async addCheck(conn: PoolConnection, table: string, constraintName: string, definition: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = ? AND CONSTRAINT_TYPE = 'CHECK'`,
+      [this.database, table, constraintName],
+    )
+    if (Number(rows[0]?.n ?? 0) > 0) return
+    await conn.query(definition)
+  }
+
+  private async dropCheck(conn: PoolConnection, table: string, constraintName: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = ? AND CONSTRAINT_TYPE = 'CHECK'`,
+      [this.database, table, constraintName],
+    )
+    if (Number(rows[0]?.n ?? 0) === 0) return
+    await conn.query(`ALTER TABLE ${this.s}.${table} DROP CHECK ${constraintName}`)
+  }
+
+  private async createTrigger(conn: PoolConnection, triggerName: string, definition: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = ? AND TRIGGER_NAME = ?`,
+      [this.database, triggerName],
+    )
+    if (Number(rows[0]?.n ?? 0) > 0) return
+    await conn.query(definition)
+  }
+
+  private async dropTrigger(conn: PoolConnection, triggerName: string): Promise<void> {
+    await conn.query(`DROP TRIGGER IF EXISTS ${this.s}.${triggerName}`)
+  }
+
+  private async addConstraint(conn: PoolConnection, table: string, constraintName: string, definition: string): Promise<void> {
+    const [rows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS n FROM information_schema.TABLE_CONSTRAINTS
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = ?`,
+      [this.database, table, constraintName],
+    )
+    if (Number(rows[0]?.n ?? 0) > 0) return
+    await conn.query(definition)
+  }
+
+  /**
+   * Run each statement of a migration in an idempotent way.
+   *
+   * Statements that begin with one of the DDL keywords we recognise are routed
+   * through the information_schema-checking helpers above. All others (CREATE
+   * TABLE IF NOT EXISTS, INSERT, UPDATE, ALTER TABLE … MODIFY, DROP TEMPORARY
+   * TABLE, etc.) are run as-is; they are either already idempotent or are data
+   * steps that belong to their version and run before it is recorded.
+   */
+  private async runMigrationStatements(conn: PoolConnection, statements: readonly string[]): Promise<void> {
+    for (const stmt of statements) {
+      const trimmed = stmt.trimStart()
+      const upper = trimmed.slice(0, 60).toUpperCase()
+
+      if (upper.startsWith('CREATE INDEX') || upper.startsWith('CREATE UNIQUE INDEX')) {
+        // Extract index name: CREATE [UNIQUE] INDEX <name> ON <table> (...)
+        const m = /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(\S+)\s+ON\s+[^.]+\.(\S+)\s+/i.exec(trimmed)
+        if (m) {
+          await this.createIndex(conn, m[2]!, m[1]!, trimmed)
+          continue
+        }
+      }
+
+      if (upper.startsWith('CREATE TRIGGER')) {
+        // Extract trigger name: CREATE TRIGGER <name>
+        const m = /^CREATE\s+TRIGGER\s+(?:\S+\.)?(\S+)\s+/i.exec(trimmed)
+        if (m) {
+          await this.createTrigger(conn, m[1]!, trimmed)
+          continue
+        }
+      }
+
+      if (upper.startsWith('DROP TRIGGER IF EXISTS')) {
+        const m = /^DROP\s+TRIGGER\s+IF\s+EXISTS\s+(?:\S+\.)?(\S+)/i.exec(trimmed)
+        if (m) {
+          await this.dropTrigger(conn, m[1]!)
+          continue
+        }
+      }
+
+      if (upper.startsWith('DROP TRIGGER ')) {
+        const m = /^DROP\s+TRIGGER\s+(?:\S+\.)?(\S+)/i.exec(trimmed)
+        if (m) {
+          await this.dropTrigger(conn, m[1]!)
+          continue
+        }
+      }
+
+      // ALTER TABLE … ADD COLUMN …
+      if (upper.startsWith('ALTER TABLE') && /ADD\s+COLUMN\s+/i.test(trimmed)) {
+        // Only handle simple single-column adds; complex ALTERs run as-is
+        const tableM = /^ALTER\s+TABLE\s+\S+\.(\S+)\s+ADD\s+COLUMN\s+(\S+)\s+/i.exec(trimmed)
+        if (tableM) {
+          await this.addColumn(conn, tableM[1]!, tableM[2]!, trimmed)
+          continue
+        }
+      }
+
+      // ALTER TABLE … DROP CHECK …
+      if (upper.startsWith('ALTER TABLE') && /DROP\s+CHECK\s+/i.test(trimmed) && !/ADD\s+/i.test(trimmed)) {
+        const m = /^ALTER\s+TABLE\s+\S+\.(\S+)\s+DROP\s+CHECK\s+(\S+)/i.exec(trimmed)
+        if (m) {
+          await this.dropCheck(conn, m[1]!, m[2]!)
+          continue
+        }
+      }
+
+      // ALTER TABLE … ADD CONSTRAINT <name> CHECK …
+      if (upper.startsWith('ALTER TABLE') && /ADD\s+CONSTRAINT\s+\S+\s+CHECK\s+/i.test(trimmed) && !/DROP\s+/i.test(trimmed)) {
+        const m = /^ALTER\s+TABLE\s+\S+\.(\S+)\s+ADD\s+CONSTRAINT\s+(\S+)\s+CHECK\s+/i.exec(trimmed)
+        if (m) {
+          await this.addCheck(conn, m[1]!, m[2]!, trimmed)
+          continue
+        }
+      }
+
+      // ALTER TABLE … ADD CONSTRAINT <name> UNIQUE / FOREIGN KEY …
+      if (upper.startsWith('ALTER TABLE') && /ADD\s+CONSTRAINT\s+/i.test(trimmed) && /UNIQUE|FOREIGN\s+KEY/i.test(trimmed) && !/DROP\s+/i.test(trimmed)) {
+        const m = /^ALTER\s+TABLE\s+\S+\.(\S+)\s+ADD\s+CONSTRAINT\s+(\S+)\s+/i.exec(trimmed)
+        if (m && !trimmed.includes(',')) {
+          await this.addConstraint(conn, m[1]!, m[2]!, trimmed)
+          continue
+        }
+      }
+
+      // Everything else: run as-is (CREATE TABLE IF NOT EXISTS, INSERT, UPDATE, etc.)
+      await conn.query(stmt)
+    }
+  }
+
   async migrate(): Promise<void> {
     const conn = await this.pool.getConnection()
-    const lock = `nostro:migrate:${this.database}`
+    // Lock name uses a SHA-256 hash when the database name would push it past 49 chars
+    // (GET_LOCK allows 64 chars; 'nostro:migrate:' is 15 chars).
+    const rawLock = `nostro:migrate:${this.database}`
+    const lock = rawLock.length <= 64
+      ? rawLock
+      : `nostro:migrate:${createHash('sha256').update(this.database).digest('hex').slice(0, 48)}`
     let locked = false
     try {
       await this.assertSupported(conn)
-      const [lockRows] = await conn.query<RowDataPacket[]>('SELECT GET_LOCK(?, 60) AS acquired', [lock])
-      if (Number(lockRows[0]?.acquired) !== 1) throw new Error(`Could not acquire the migration lock for ${this.database}.`)
-      locked = true
       await conn.query(`CREATE DATABASE IF NOT EXISTS ${this.s} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
       await conn.query(`USE ${this.s}`)
       await conn.query(
@@ -3139,6 +3338,7 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
            applied_at ${TIME} NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
          )${ENGINE}`,
       )
+      // Add checksum column if it was never added (databases created before the column was introduced).
       const [colRows] = await conn.query<RowDataPacket[]>(
         `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'migrations' AND COLUMN_NAME = 'checksum'`,
@@ -3147,10 +3347,19 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
       if (Number(colRows[0]?.n ?? 0) === 0) {
         await conn.query(`ALTER TABLE ${this.s}.migrations ADD COLUMN checksum VARCHAR(64)`)
       }
-      const [applied] = await conn.query<RowDataPacket[]>(
+
+      // Probe trigger privilege before acquiring the migration lock and before any DDL.
+      // This leaves the database unchanged on error 1419.
+      await this.probeTriggerPrivilege(conn)
+
+      const [lockRows] = await conn.query<RowDataPacket[]>('SELECT GET_LOCK(?, 60) AS acquired', [lock])
+      if (Number(lockRows[0]?.acquired) !== 1) throw new Error(`Could not acquire the migration lock for ${this.database}.`)
+      locked = true
+
+      const [appliedRows] = await conn.query<RowDataPacket[]>(
         `SELECT version, checksum FROM ${this.s}.migrations ORDER BY version`,
       )
-      for (const row of applied) {
+      for (const row of appliedRows) {
         const v = Number(row.version)
         if (v > MIGRATIONS.length) {
           throw new SchemaVersionError(v, MIGRATIONS.length)
@@ -3165,15 +3374,40 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
           throw new SchemaChecksumError(v, MIGRATION_CHECKSUMS[v - 1] ?? 'unknown', checksum)
         }
       }
-      const version = applied.length === 0 ? 0 : Number(applied[applied.length - 1]!.version)
-      for (let v = version + 1; v <= MIGRATIONS.length; v++) {
-        for (const statement of MIGRATIONS[v - 1]!(this.s)) await conn.query(statement)
-        await conn.query(`INSERT INTO ${this.s}.migrations (version, checksum) VALUES (?, ?)`, [
-          v,
-          MIGRATION_CHECKSUMS[v - 1]!,
-        ])
+
+      const appliedVersions = new Set(appliedRows.map((r) => Number(r.version)))
+      // The highest version that has a row in migrations, regardless of gaps.
+      const maxApplied = appliedRows.length === 0 ? 0 : Number(appliedRows[appliedRows.length - 1]!.version)
+
+      // Run every migration that has not been fully recorded yet, in order.
+      // For migrations that are partially applied (stuck databases), the idempotent
+      // helpers skip already-done DDL so only the remaining statements execute.
+      for (let v = 1; v <= MIGRATIONS.length; v++) {
+        if (appliedVersions.has(v)) continue
+        await this.runMigrationStatements(conn, MIGRATIONS[v - 1]!(this.s))
+        await conn.query(
+          `INSERT INTO ${this.s}.migrations (version, checksum) VALUES (?, ?)
+           ON DUPLICATE KEY UPDATE checksum = VALUES(checksum)`,
+          [v, MIGRATION_CHECKSUMS[v - 1]!],
+        )
       }
-      if (version < 5) await this.backfillReferenceIndex(conn)
+
+      // backfillReferenceIndex is idempotent (INSERT IGNORE) and must run whenever
+      // the reference index table exists but was not fully populated. This covers
+      // databases stuck between version 5 and the backfill, and databases that were
+      // migrated by old code that only ran it when starting from below version 5.
+      if (maxApplied < MIGRATIONS.length) {
+        // Only needed if the index table was created but possibly not filled.
+        const [idxTable] = await conn.query<RowDataPacket[]>(
+          `SELECT COUNT(*) AS n FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'expectation_reference_index'`,
+          [this.database],
+        )
+        if (Number(idxTable[0]?.n ?? 0) > 0) {
+          await this.backfillReferenceIndex(conn)
+        }
+      }
+
       this.versionChecked = true
     } finally {
       if (locked) await conn.query('SELECT RELEASE_LOCK(?)', [lock]).catch(() => undefined)

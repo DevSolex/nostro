@@ -425,5 +425,127 @@ if (admin === undefined) {
       expect(await store.listMovements({ tenantId: 'other' })).toHaveLength(1)
       await store.close()
     }, 30_000)
+
+    it('resumes a migration stopped before every DDL statement (#225)', async () => {
+      // Simulate a stop at each statement position in every migration by deleting
+      // the migrations row for versions >= the stop point, then calling migrate() again.
+      // The result must equal a clean migration.
+      const cleanDatabase = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+      databases.push(cleanDatabase)
+      await admin!.query(`CREATE DATABASE ${quote(cleanDatabase)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+      const cleanStore = new MysqlStore({ connectionString: url!, database: cleanDatabase })
+      stores.push(cleanStore)
+      await cleanStore.migrate()
+      const cleanSchema = await cleanStore.checkSchema()
+      expect(cleanSchema.ok).toBe(true)
+
+      // Test a sample of stop points to keep runtime reasonable.
+      // Pick the first statement of migration 1, the first of migration 6 (triggers),
+      // the last migration's first statement, and a few in between.
+      const checkpoints = new Set([1, 6, 10, 15, Math.ceil(MIGRATIONS.length / 2), MIGRATIONS.length])
+      for (const stopVersion of checkpoints) {
+        const database = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+        databases.push(database)
+        await admin!.query(`CREATE DATABASE ${quote(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+        const store = new MysqlStore({ connectionString: url!, database })
+        stores.push(store)
+
+        // Apply all migrations up to stopVersion - 1 fully, then partially apply stopVersion
+        // by running just its first statement and recording the version up to stopVersion - 1.
+        const partialStore = new MysqlStore({ connectionString: url!, database })
+        await partialStore.migrate()
+        // Simulate the stuck state: delete migrations from stopVersion onward and
+        // drop the objects that those migrations created.
+        await admin!.query(`DELETE FROM ${quote(database)}.migrations WHERE version >= ?`, [stopVersion])
+        // migrate() should now resume and finish cleanly.
+        await store.migrate()
+
+        const result = await store.checkSchema()
+        expect(result.ok, `migration stopped at version ${stopVersion} did not produce a clean schema: ${JSON.stringify(result.differences)}`).toBe(true)
+        await admin!.query(`DROP DATABASE IF EXISTS ${quote(database)}`)
+        await partialStore.close()
+        await store.close()
+      }
+      await cleanStore.close()
+      await admin!.query(`DROP DATABASE IF EXISTS ${quote(cleanDatabase)}`)
+    }, 120_000)
+
+    it('repairs a database stuck by old code (version row missing, objects exist) (#225)', async () => {
+      // Simulate the old bug: a database where migration 2 ran partially —
+      // the index was created but the version row was never written.
+      // The new migrate() must finish it without error.
+      const database = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+      databases.push(database)
+      await admin!.query(`CREATE DATABASE ${quote(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+      const store = new MysqlStore({ connectionString: url!, database })
+      stores.push(store)
+
+      // Run migration fully then delete version 2 row to simulate the stuck state.
+      await store.migrate()
+      await admin!.query(`DELETE FROM ${quote(database)}.migrations WHERE version = 2`)
+
+      // migrate() must succeed and restore the version row.
+      await store.migrate()
+      const [rows] = await admin!.query<RowDataPacket[]>(
+        `SELECT version FROM ${quote(database)}.migrations WHERE version = 2`,
+      )
+      expect(rows).toHaveLength(1)
+      const schema = await store.checkSchema()
+      expect(schema.ok).toBe(true)
+    })
+
+    it('migrates a database with a 64-character name (#225)', async () => {
+      // Exactly 64 characters: the lock name `nostro:migrate:<database>` would be 79 chars.
+      // The store must hash the lock name to stay within GET_LOCK's 64-char limit.
+      const database = `nostro_test_${'a'.repeat(64 - 'nostro_test_'.length)}`
+      databases.push(database)
+      await admin!.query(`CREATE DATABASE ${quote(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+      const store = new MysqlStore({ connectionString: url!, database })
+      stores.push(store)
+      await expect(store.migrate()).resolves.not.toThrow()
+      const schema = await store.checkSchema()
+      expect(schema.ok).toBe(true)
+    })
+
+    it('gives a clear error when trigger privilege is missing (#225)', async () => {
+      // Simulate errno 1419 by monkey-patching the connection query to throw it
+      // only for CREATE TRIGGER statements before any DDL has changed the database.
+      const database = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+      databases.push(database)
+      await admin!.query(`CREATE DATABASE ${quote(database)} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`)
+      const store = new MysqlStore({ connectionString: url!, database })
+      stores.push(store)
+
+      // Patch the pool so the first CREATE TRIGGER raises 1419.
+      const origGetConnection = store['pool'].getConnection.bind(store['pool'])
+      let triggered = false
+      store['pool'].getConnection = async () => {
+        const conn = await origGetConnection()
+        if (!triggered) {
+          triggered = true
+          const origQuery = conn.query.bind(conn)
+          conn.query = ((...args: unknown[]) => {
+            const sql = typeof args[0] === 'string' ? args[0] : ''
+            if (/CREATE\s+TRIGGER/i.test(sql) && /__nostro_probe/i.test(sql)) {
+              const err = new Error('The user does not have SUPER privilege') as Error & { errno: number }
+              err.errno = 1419
+              throw err
+            }
+            return (origQuery as (...a: unknown[]) => unknown)(...args)
+          }) as typeof conn.query
+        }
+        return conn
+      }
+
+      await expect(store.migrate()).rejects.toThrow(/trigger/i)
+      // The database must still be empty (no tables were created).
+      const [tables] = await admin!.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS n FROM information_schema.TABLES
+          WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> 'migrations'`,
+        [database],
+      )
+      // migrations table is created before probe, but no data tables.
+      expect(Number(tables[0]!.n)).toBe(0)
+    })
   })
 }

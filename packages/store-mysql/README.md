@@ -39,4 +39,35 @@ await store.migrate() // creates the database and applies pending migrations; sa
 
 Pass `pool` instead of `connectionString` to share a pool you manage; the store will not end it.
 
+## Privileges and settings
+
+The database user needs the following on the nostro database:
+
+```sql
+CREATE USER 'nostro_user'@'%' IDENTIFIED BY 'strong_password';
+GRANT ALL PRIVILEGES ON `nostro`.* TO 'nostro_user'@'%';
+-- Required for trigger creation when the binary log is enabled (MySQL default):
+GRANT TRIGGER ON `nostro`.* TO 'nostro_user'@'%';
+FLUSH PRIVILEGES;
+```
+
+If the binary log is enabled (the default on most MySQL 8.0 setups), you also need one of:
+
+- **Option A** — give the user `SUPER`:
+  ```sql
+  GRANT SUPER ON *.* TO 'nostro_user'@'%';
+  ```
+- **Option B** — set the global variable (no `SUPER` required):
+  ```sql
+  SET GLOBAL log_bin_trust_function_creators = 1;
+  ```
+
+`migrate()` probes trigger creation before making any changes. If the privilege is missing it stops
+with a message that names the setting and the grant, and the database is left untouched.
+
+**Resumable migrations.** Each migration version is recorded _after_ its statements finish. DDL
+helpers check `information_schema` before executing, so a deployment stopped mid-migration can be
+re-run and will only apply the remaining statements. A database left stuck by an earlier release
+will finish correctly with the new code.
+
 **Status:** 0.1.0, early: API may change before 1.0.

@@ -35,19 +35,21 @@ jobs:
       mysql:
         image: mysql:8.0
         env:
-          MYSQL_ROOT_PASSWORD: nostro
+          MYSQL_ROOT_PASSWORD: nostro_root
           MYSQL_DATABASE: nostro
+          MYSQL_USER: nostro_user
+          MYSQL_PASSWORD: nostro
         ports: ['3306:3306']
         # In memory: every test store runs the whole schema, and fsyncing that much DDL takes minutes.
         options: >-
           --tmpfs /var/lib/mysql
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pnostro"
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pnostro_root"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
     env:
       NOSTRO_TEST_DATABASE_URL: postgres://nostro:nostro@localhost:5432/nostro
-      NOSTRO_TEST_MYSQL_DATABASE_URL: mysql://root:nostro@127.0.0.1:3306/nostro
+      NOSTRO_TEST_MYSQL_DATABASE_URL: mysql://nostro_user:nostro@127.0.0.1:3306/nostro
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -63,6 +65,14 @@ jobs:
       - run: pnpm vitest run tools/eslint-plugin-nostro
       - run: pnpm -r build
       - run: pnpm contracts:check
+      - name: Grant MySQL user privileges
+        run: |
+          mysql -h 127.0.0.1 -uroot -pnostro_root -e "
+            GRANT ALL PRIVILEGES ON \`nostro%\`.* TO 'nostro_user'@'%';
+            GRANT TRIGGER ON \`nostro%\`.* TO 'nostro_user'@'%';
+            SET GLOBAL log_bin_trust_function_creators = 1;
+            FLUSH PRIVILEGES;
+          "
       - run: pnpm test
       - name: Verify SQLite backup and restore
         run: node scripts/check-backup-restore.mjs
