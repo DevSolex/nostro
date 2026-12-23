@@ -174,7 +174,7 @@ function decideSingleMemo(
   const strategies = options.strategies ?? DEFAULT_STRATEGIES
   const threshold = options.threshold ?? 0.7
   const margin = options.margin ?? 0.15
-  const totalConsidered = considered ?? candidates.length
+  const totalConsidered = candidates.length
 
   if (movement.kind === 'fee') {
     return { outcome: 'ignore', reason: 'network fee: posted to expense, never matched' }
