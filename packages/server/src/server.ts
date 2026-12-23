@@ -1995,7 +1995,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
 
       // ---- Account migration (issue #55) ------------------------------------
 
-      v1.post<{ Body: { from: string; to: string; note?: string; effectiveAt?: string } }>(
+      v1.post<{ Body: { from: string; to: string; note?: string; effectiveAt?: string; entityId?: string } }>(
         '/chart/move',
         {
           schema: {
@@ -2008,6 +2008,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
                 to: { type: 'string', minLength: 1, maxLength: 256 },
                 note: { type: 'string', minLength: 1, maxLength: 2000 },
                 effectiveAt: { type: 'string', format: 'date-time' },
+                entityId: { type: 'string', minLength: 1, maxLength: 256 },
               },
             },
           },
@@ -2027,6 +2028,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
               to: body.to,
               ...(body.note !== undefined ? { note: body.note } : {}),
               ...(body.effectiveAt !== undefined ? { effectiveAt: new Date(body.effectiveAt) } : {}),
+              ...(body.entityId !== undefined ? { entityId: body.entityId } : {}),
             })
             return { moved: result.moved, assets: result.assets }
           } catch (err) {
@@ -2034,6 +2036,9 @@ export function createServer(options: ServerOptions): FastifyInstance {
               throw new HttpProblem(422, 'invalid_request', err.message)
             }
             if (err instanceof ConstraintError && err.constraint === 'journal_period_closed') {
+              throw new HttpProblem(409, 'resolution_refused', err.message)
+            }
+            if (err instanceof Error && err.message.includes('closed period')) {
               throw new HttpProblem(409, 'resolution_refused', err.message)
             }
             throw err

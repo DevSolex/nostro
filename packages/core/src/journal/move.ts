@@ -59,6 +59,10 @@ export interface MoveAccountOptions {
    * The store will refuse a date that falls inside a closed accounting period.
    */
   readonly effectiveAt?: Date
+  /** Entity attribution stamped on the reclass lines. */
+  readonly entityId?: string | null
+  /** Additional cash account codes from a custom chart of accounts that must not be moved. */
+  readonly cashAccounts?: readonly string[]
 }
 
 export interface MoveAccountResult {
@@ -95,11 +99,23 @@ function collectBalances(entries: readonly JournalEntry[], account: string): Map
 
 const CASH_PREFIX_RE = /^assets:stellar:/
 
+/** Reconstruct the append-only from → to move map from migration reclass entries (#204). */
+export function accountMovesFromEntries(entries: readonly JournalEntry[]): Map<string, string> {
+  const moves = new Map<string, string>()
+  for (const entry of entries) {
+    if (entry.kind !== 'reclass' || !entry.description.startsWith('Account migration:')) continue
+    const credit = entry.lines.find((l) => l.side === 'credit')
+    const debit = entry.lines.find((l) => l.side === 'debit')
+    if (credit !== undefined && debit !== undefined) moves.set(credit.account, debit.account)
+  }
+  return moves
+}
+
 export async function moveAccount(options: MoveAccountOptions): Promise<MoveAccountResult> {
   const { store, tenantId, from, to } = options
 
   if (from === to) throw new Error('moveAccount: "from" and "to" must be different account codes.')
-  if (CASH_PREFIX_RE.test(from)) {
+  if (CASH_PREFIX_RE.test(from) || options.cashAccounts?.includes(from) === true) {
     throw new Error(
       `moveAccount: "${from}" is a cash account. Cash legs are tied to the chain and cannot be moved.`,
     )
@@ -147,8 +163,8 @@ export async function moveAccount(options: MoveAccountOptions): Promise<MoveAcco
       const amount = Money.fromRaw(absRaw, bal.asset, bal.decimals)
 
       const lines: NewJournalLine[] = [
-        { account: from, role: 'other', side: fromSide, amount, expectationId: null, exceptionId: null },
-        { account: to, role: 'other', side: toSide, amount, expectationId: null, exceptionId: null },
+        { account: from, entityId: options.entityId ?? null, role: 'other', side: fromSide, amount, expectationId: null, exceptionId: null },
+        { account: to, entityId: options.entityId ?? null, role: 'other', side: toSide, amount, expectationId: null, exceptionId: null },
       ]
 
       await tx.postJournalEntry({
