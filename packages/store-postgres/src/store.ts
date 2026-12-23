@@ -1288,7 +1288,7 @@ function periodBlockerCounts(raw: unknown): Readonly<Record<string, number>> {
 class PgTx extends PgReader implements StoreTx {
   private open = true
   private savepoints = 0
-  private readonly periodLocks = new Set<string>()
+  private readonly tenantLocks = new Set<string>()
   private readonly direct: Run
   private roleLifted: Promise<void> | undefined
 
@@ -1315,11 +1315,18 @@ class PgTx extends PgReader implements StoreTx {
     this.open = false
   }
 
+  private async lockTenant(tenantId: string, run: Run = this.run): Promise<void> {
+    if (this.tenantLocks.has(tenantId)) return
+    await run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant:${this.s}:${tenantId}`])
+    this.tenantLocks.add(tenantId)
+  }
+
+  private async lockTenants(tenantIds: readonly string[], run: Run = this.run): Promise<void> {
+    for (const tenantId of [...new Set(tenantIds)].sort()) await this.lockTenant(tenantId, run)
+  }
+
   async lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null> {
-    if (!this.periodLocks.has(tenantId)) {
-      await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:journal-period:${this.s}:${tenantId}`])
-      this.periodLocks.add(tenantId)
-    }
+    await this.lockTenant(tenantId)
     return this.getJournalPeriod(tenantId)
   }
 
@@ -1359,24 +1366,17 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   /**
-   * Append events to the event log in this transaction. Acquires the per-tenant
-   * advisory lock once per distinct tenant in deterministic order, then inserts
-   * in chunks of up to 1,000 rows so statement count stays flat for batches.
+   * Append events to the event log in this transaction. The tenant advisory lock
+   * is held until commit, then inserts run in chunks of up to 1,000 rows.
    */
   private async emitAll(events: readonly NewOutboxEvent[]): Promise<void> {
     if (events.length === 0) return
-    const tenants = new Set<string>()
     for (const event of events) {
       if (this.pin?.tenant !== undefined && this.pin.tenant !== event.tenantId) {
         throw new Error(`event tenant ${JSON.stringify(event.tenantId)} does not match the pinned tenant`)
       }
-      tenants.add(event.tenantId)
     }
-    const lockKeys = [...tenants].sort().map((t) => `nostro:events:${this.s}:${t}`)
-    await this.run(
-      'SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k',
-      [lockKeys],
-    )
+    await this.lockTenants(events.map((e) => e.tenantId))
     const nowIso = this.now().toISOString()
     for (let i = 0; i < events.length; i += 1_000) {
       const chunk = events.slice(i, i + 1_000).map((event, ordinal) => ({
@@ -1409,6 +1409,7 @@ class PgTx extends PgReader implements StoreTx {
 
   override async getExpectation(tenantId: string, id: string, lock = false): Promise<Expectation | null> {
     if (!lock) return super.getExpectation(tenantId, id)
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ExpectationRow>(
       `SELECT * FROM ${this.s}.expectations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
       [tenantId, id],
@@ -1424,7 +1425,7 @@ class PgTx extends PgReader implements StoreTx {
 
   /** A locking read: the movement is held until the transaction ends. */
   override async getMovement(tenantId: string, id: string): Promise<Movement | null> {
-    await this.lockJournalPeriod(tenantId)
+    await this.lockTenant(tenantId)
     const [row] = await this.run<MovementRow>(
       `SELECT * FROM ${this.s}.movements WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
       [tenantId, id],
@@ -1434,6 +1435,7 @@ class PgTx extends PgReader implements StoreTx {
 
   /** A locking read: the cursor row is created if absent, then held until the transaction ends. */
   override async getCursor(k: CursorKey): Promise<string | null> {
+    await this.lockTenant(k.tenantId)
     const params = [k.tenantId, k.network, k.source, k.account]
     await this.run(
       `INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, value)
@@ -1450,6 +1452,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async setCursor(k: CursorKey, value: string): Promise<void> {
     checkCursorValue(value)
+    await this.lockTenant(k.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, value) VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (tenant_id, network, source, account) DO UPDATE SET value = EXCLUDED.value`,
@@ -1458,6 +1461,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertApiKey(input: NewApiKeyRow): Promise<ApiKeyRow> {
+    await this.lockTenant(input.tenantId)
     const savepoint = `nostro_${++this.savepoints}`
     await this.run(`SAVEPOINT ${savepoint}`)
     try {
@@ -1465,7 +1469,6 @@ class PgTx extends PgReader implements StoreTx {
         `INSERT INTO ${this.s}.api_keys (id, tenant_id, label, digest, scopes, created_at, expires_at, rate_per_minute) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [input.id, input.tenantId, input.label, input.digest, JSON.stringify([...input.scopes]), input.createdAt, input.expiresAt ?? null, input.ratePerMinute ?? null],
       )
-      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
     } catch (err) {
       await this.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
       if (isUniqueViolation(err, 'api_keys_digest_unique')) {
@@ -1473,6 +1476,7 @@ class PgTx extends PgReader implements StoreTx {
       }
       throw err
     }
+    await this.run(`RELEASE SAVEPOINT ${savepoint}`)
     const [row] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1`, [input.id])
     return toApiKey(row!)
   }
@@ -1500,8 +1504,14 @@ class PgTx extends PgReader implements StoreTx {
     }
   }
 
+  private async lockKeyTenant(id: string, run: Run = this.run): Promise<void> {
+    const [row] = await run<{ tenant_id: string }>(`SELECT tenant_id FROM ${this.s}.api_keys WHERE id = $1`, [id])
+    if (row !== undefined) await this.lockTenant(row.tenant_id, run)
+  }
+
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {
     return this.keyAdmin(async (run) => {
+      await this.lockKeyTenant(id, run)
       const [row] = await run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1 FOR UPDATE`, [id])
       if (row === undefined) throw new NotFoundError('api_key', id)
       if (row.revoked_at === null) {
@@ -1514,6 +1524,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
     return this.keyAdmin(async (run) => {
+      await this.lockKeyTenant(id, run)
       const [row] = await run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = $1 FOR UPDATE`, [id])
       if (row === undefined) throw new NotFoundError('api_key', id)
       await run(
@@ -1527,6 +1538,16 @@ class PgTx extends PgReader implements StoreTx {
 
   async recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date }[]): Promise<void> {
     await this.keyAdmin(async (run) => {
+      if (uses.length > 0) {
+        const ids = uses.map(({ id }) => id)
+        const tenants = new Set<string>()
+        for (let i = 0; i < ids.length; i += 1_000) {
+          const chunk = ids.slice(i, i + 1_000)
+          const rows = await run<{ tenant_id: string }>(`SELECT DISTINCT tenant_id FROM ${this.s}.api_keys WHERE id = ANY($1::text[])`, [chunk])
+          for (const row of rows) tenants.add(row.tenant_id)
+        }
+        await this.lockTenants([...tenants], run)
+      }
       for (const { id, at } of uses) {
         await run(`UPDATE ${this.s}.api_keys SET last_used_at = GREATEST(COALESCE(last_used_at, 'epoch'), $2) WHERE id = $1`, [id, at])
       }
@@ -1534,6 +1555,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertApiWrite(input: NewApiWriteRow): Promise<ApiWriteRow> {
+    await this.lockTenant(input.tenantId)
     const [row] = await this.run<{ seq: string | number }>(
       `INSERT INTO ${this.s}.api_writes (
          request_id, phase, tenant_id, occurred_at, key_id, key_label,
@@ -1563,6 +1585,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow> {
+    await this.lockTenant(row.tenantId)
     if (row.source !== 'discovered') {
       await this.run(`DELETE FROM ${this.s}.ignored_discovered_accounts WHERE tenant_id = $1 AND account = $2`, [
         row.tenantId,
@@ -1579,6 +1602,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async removeWatchedAccount(tenantId: string, account: string): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const removed = await this.run<{ account: string; source: string }>(
       `DELETE FROM ${this.s}.watched_accounts WHERE tenant_id = $1 AND account = $2 RETURNING account, source`,
       [tenantId, account],
@@ -1596,6 +1620,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async addDiscoveryRule(n: NewDiscoveryRule): Promise<DiscoveryRule> {
     assertValidNewDiscoveryRule(n)
+    await this.lockTenant(n.tenantId)
     const now = this.now()
     const [existing] = await this.run<DiscoveryRuleDbRow>(
       `SELECT * FROM ${this.s}.discovery_rules WHERE tenant_id = $1 AND sponsor = $2`,
@@ -1617,6 +1642,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const removed = await this.run<{ sponsor: string }>(
       `DELETE FROM ${this.s}.discovery_rules WHERE tenant_id = $1 AND sponsor = $2 RETURNING sponsor`,
       [tenantId, sponsor],
@@ -1629,6 +1655,7 @@ class PgTx extends PgReader implements StoreTx {
     sponsor: string,
     result: { readonly at: Date; readonly count: number; readonly error: string | null },
   ): Promise<DiscoveryRule | null> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<DiscoveryRuleDbRow>(
       `UPDATE ${this.s}.discovery_rules
           SET last_run_at = $1, last_count = $2, last_error = $3, updated_at = $4
@@ -1641,6 +1668,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async setWalletLimit(n: NewWalletLimit): Promise<WalletLimit> {
     assertValidNewWalletLimit(n)
+    await this.lockTenant(n.tenantId)
     const now = this.now()
     const [row] = await this.run<WalletLimitDbRow>(
       `INSERT INTO ${this.s}.wallet_limits (id, tenant_id, account, asset, min_decimals, min_amount, max_decimals, max_amount, created_at, updated_at)
@@ -1669,6 +1697,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async removeWalletLimit(tenantId: string, account: string, assetId: AssetId): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const removed = await this.run<{ id: string }>(
       `DELETE FROM ${this.s}.wallet_limits WHERE tenant_id = $1 AND account = $2 AND asset = $3 RETURNING id`,
       [tenantId, account, assetId],
@@ -1677,6 +1706,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async recordSyncState(state: SyncStateRow): Promise<void> {
+    await this.lockTenant(state.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.sync_state (tenant_id, network, source, account, cursor, last_attempt_at, last_success_at, caught_up, last_error, last_error_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -1699,6 +1729,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt> {
+    await this.lockTenant(attempt.tenantId)
     const [row] = await this.run<DeliveryAttemptRow>(
       `INSERT INTO ${this.s}.webhook_delivery_attempts
          (id, tenant_id, consumer, event_id, event_seq, attempt_at, http_status, error, duration_ms, outcome)
@@ -1719,6 +1750,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
        VALUES ($1, $2, $3, $4, $5)
@@ -1731,10 +1763,12 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(`DELETE FROM ${this.s}.webhook_retry_states WHERE tenant_id = $1 AND consumer = $2`, [tenantId, consumer])
   }
 
   async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ParkedEventRow>(
       `INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
        VALUES ($1, $2, $3, $4, $5, $6, 1) RETURNING *`,
@@ -1744,6 +1778,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = $1 AND consumer = $2 AND event_seq = $3`,
       [tenantId, consumer, eventSeq],
@@ -1751,6 +1786,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = $1 AND consumer = $2 AND event_seq < $3`,
       [tenantId, consumer, seq],
@@ -1758,6 +1794,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    await this.lockTenant(key.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -1777,6 +1814,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
+    await this.lockTenant(input.tenantId)
     const key = eventCursorKey(input.tenantId, input.consumer)
     const current = await this.getCursor(key)
     if ((current === null ? 0 : Number(current)) !== input.expectedSeq) return null
@@ -1791,7 +1829,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult> {
     if (!Number.isFinite(olderThan.getTime())) throw new Error('olderThan must be a valid date')
-    await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:events:${this.s}:${tenantId}`])
+    await this.lockTenant(tenantId)
     const [bounds] = await this.run<{ prefix_through: string | number | null; consumer_through: string | number | null }>(
       `SELECT
          coalesce(
@@ -1827,6 +1865,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async insertEntity(n: NewEntity): Promise<Entity> {
     assertValidNewEntity(n)
+    await this.lockTenant(n.tenantId)
     if (await this.getEntity(n.tenantId, n.id) !== null) {
       throw new ConstraintError('entity_duplicate', `entity ${n.id} already exists in this tenant`)
     }
@@ -1847,6 +1886,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async assignAccountEntity(n: NewAccountEntity): Promise<AccountEntity> {
     assertValidNewAccountEntity(n)
+    await this.lockTenant(n.tenantId)
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
@@ -1866,6 +1906,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async linkInternalTransfer(n: NewInternalTransferLink): Promise<InternalTransferLink> {
     assertValidNewInternalTransferLink(n)
+    await this.lockTenant(n.tenantId)
     const a = await this.lockMovement(n.tenantId, n.movementIds[0])
     const b = await this.lockMovement(n.tenantId, n.movementIds[1])
     if (a.network !== n.network || b.network !== n.network) {
@@ -1924,8 +1965,8 @@ class PgTx extends PgReader implements StoreTx {
   async insertTenantChart(input: NewTenantChart): Promise<TenantChart> {
     if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
     const chart = validateChart(input.chart)
-    // Two writers at once queue here, so each gets its own version (issue #213).
-    await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant-chart:${this.s}:${input.tenantId}`])
+    // One tenant lock serialises all writers, so each gets its own version (issue #213).
+    await this.lockTenant(input.tenantId)
     const [row] = await this.run<TenantChartRow>(
       `INSERT INTO ${this.s}.tenant_charts (tenant_id, version, chart, note, created_at)
        SELECT $1, COALESCE(MAX(version), 0) + 1, $2::jsonb, $3, $4 FROM ${this.s}.tenant_charts WHERE tenant_id = $1
@@ -1937,6 +1978,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening> {
     assertValidNewAccountOpening(opening)
+    await this.lockTenant(opening.tenantId)
     if (await this.getAccountOpening(opening.tenantId, opening.network, opening.account) !== null) {
       throw new ConstraintError('account_opening_duplicate', `${opening.network}:${opening.account} already has an opening`)
     }
@@ -1979,6 +2021,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {
+    await this.lockTenants(records.map((r) => r.tenantId))
     for(const r of records){
       const movement=await this.getMovement(r.tenantId,r.movementId)
       if(movement===null||movement.network!==r.network) throw new Error('source record movement is missing or outside its tenant/network')
@@ -1992,6 +2035,7 @@ class PgTx extends PgReader implements StoreTx {
   async insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult> {
     batch.forEach(assertValidNewMovement)
     if (batch.length === 0) return { inserted: [], duplicates: [], conflicts: [] }
+    await this.lockTenants(batch.map((m) => m.tenantId))
 
     // Keep only the first input for each dedupe key in the SQL input. Repeated
     // keys in the same batch are classified against the final stored row below,
@@ -2221,6 +2265,7 @@ class PgTx extends PgReader implements StoreTx {
     options?: { readonly announce?: boolean },
   ): Promise<ClaimableUpsertResult> {
     assertValidNewClaimableBalance(n)
+    await this.lockTenant(n.tenantId)
     const at = this.now().toISOString()
     const existing = await this.getClaimableBalance(n.tenantId, n.network, n.balanceId)
     if (existing !== null && existing.status !== 'waiting') return { record: existing, announced: false }
@@ -2271,6 +2316,7 @@ class PgTx extends PgReader implements StoreTx {
     balanceId: string,
     status: ClaimableStatus,
   ): Promise<ClaimableBalance> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ClaimableBalanceRow>(
       `UPDATE ${this.s}.claimable_balances SET status = $1, updated_at = $2
        WHERE tenant_id = $3 AND network = $4 AND balance_id = $5
@@ -2283,6 +2329,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async recordMovementConfirmation(n: NewMovementConfirmation): Promise<MovementConfirmation> {
     assertValidConfirmationStatus(n.status)
+    await this.lockTenant(n.tenantId)
     if (await this.getMovement(n.tenantId, n.movementId) === null) {
       throw new NotFoundError('movement', n.movementId)
     }
@@ -2312,6 +2359,7 @@ class PgTx extends PgReader implements StoreTx {
     disposition: Disposition,
     reason?: string,
   ): Promise<Movement> {
+    await this.lockTenant(tenantId)
     const m = await this.lockMovement(tenantId, movementId)
     const allocations = await this.listAllocations({ tenantId, movementId })
     const exceptions = await this.listExceptions({ tenantId, movementId })
@@ -2327,6 +2375,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertSchedule(n: NewSchedule): Promise<Schedule> {
+    await this.lockTenant(n.tenantId)
     const [memoType, memoValue, memoText] = memoColumns(n.memo ?? null)
     const now = this.now()
     const [row] = await this.run<ScheduleRow>(
@@ -2341,6 +2390,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ScheduleRow>(
       `SELECT * FROM ${this.s}.schedules WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id],
     )
@@ -2351,6 +2401,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ScheduleRow>(
       `UPDATE ${this.s}.schedules SET ended_at = $3, updated_at = $4 WHERE tenant_id = $1 AND id = $2 RETURNING *`,
       [tenantId, id, endedAt, this.now()],
@@ -2360,6 +2411,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertExpectations(batch: readonly NewExpectation[]): Promise<Expectation[]> {
+    await this.lockTenants(batch.map((n) => n.tenantId))
     for (let i = 0; i < batch.length; i++) {
       try {
         assertValidNewExpectation(batch[i]!)
@@ -2419,10 +2471,6 @@ class PgTx extends PgReader implements StoreTx {
     const maxMuxedByAccount = new Map<string, bigint>()
     const usedMuxed = new Set<string>()
     if (muxedAccounts.size > 0) {
-      const lockKeys = [...muxedAccounts.values()]
-        .map((a) => `nostro:muxed:${this.s}:${a.tenantId}:${a.account}`)
-        .sort()
-      await this.run('SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k', [lockKeys])
       const acctList = [...muxedAccounts.values()].map((a) => ({ tenant_id: a.tenantId, account: a.account }))
       if (batch.some((n) => n.muxedId === 'issue')) {
         const rows = await this.run<{ tenant_id: string; account: string; max: string | null }>(
@@ -2463,10 +2511,6 @@ class PgTx extends PgReader implements StoreTx {
     const takenFpByBucket = new Map<string, Set<bigint>>()
     const openAmountsByBucket = new Map<string, { decimals: number; raw: bigint }[]>()
     if (fpBuckets.size > 0) {
-      const lockKeys = [...fpBuckets.values()]
-        .map((b) => `nostro:fingerprint:${this.s}:${b.tenantId}:${b.account}:${b.asset}`)
-        .sort()
-      await this.run('SELECT pg_advisory_xact_lock(hashtext(k)) FROM unnest($1::text[]) AS k', [lockKeys])
       const bucketList = [...fpBuckets.values()].map((b) => ({ tenant_id: b.tenantId, account: b.account, asset: b.asset }))
       // Open and part-paid invoices hold their suffix, and their amount (or what is left of it)
       // must not be reachable by a new fingerprinted amount (#186).
@@ -2604,7 +2648,6 @@ class PgTx extends PgReader implements StoreTx {
         )
         createdRows.push(...inserted)
       }
-      await this.run(`RELEASE SAVEPOINT ${savepoint}`)
     } catch (err) {
       await this.run(`ROLLBACK TO SAVEPOINT ${savepoint}`)
       if (isUniqueViolation(err, 'expectations_reference_unique')) {
@@ -2622,6 +2665,7 @@ class PgTx extends PgReader implements StoreTx {
       }
       throw err
     }
+    await this.run(`RELEASE SAVEPOINT ${savepoint}`)
 
     const indexRows: { tenant_id: string; normalized: string; expectation_id: string }[] = []
     for (let i = 0; i < batch.length; i++) {
@@ -2685,7 +2729,6 @@ class PgTx extends PgReader implements StoreTx {
     })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
-      await this.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:muxed:${this.s}:${tenantId}:${e.account}`])
       const rows = await this.run<{ id: string }>(`SELECT id FROM ${this.s}.expectations WHERE tenant_id = $1 AND account = $2 AND muxed_id = $3 AND id <> $4`, [tenantId, e.account, changes.muxedId.toString(), id])
       muxedIdTaken = rows.length > 0
     }
@@ -2795,6 +2838,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async recordDecision(n: NewDecisionSnapshot): Promise<DecisionRecord> {
+    await this.lockTenant(n.tenantId)
     const [row] = await this.run<DecisionRow>(
       `INSERT INTO ${this.s}.decisions (tenant_id, movement_id, decided_at, snapshot)
        VALUES ($1, $2, $3, $4::json)
@@ -2815,6 +2859,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n)
+    await this.lockTenant(n.tenantId)
     const period = await this.lockJournalPeriod(n.tenantId)
     // Locking the movement serialises posters, so the posting-number check
     // below sees every entry committed before it.
@@ -2932,6 +2977,7 @@ class PgTx extends PgReader implements StoreTx {
 
   async openException(n: NewException): Promise<ExceptionRecord> {
     assertValidNewException(n)
+    await this.lockTenant(n.tenantId)
     if (n.movementId != null && (await this.getMovement(n.tenantId, n.movementId)) === null) {
       throw new NotFoundError('movement', n.movementId)
     }
@@ -2964,6 +3010,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord> {
+    await this.lockTenant(tenantId)
     const [current] = await this.run<ExceptionRow>(
       `SELECT * FROM ${this.s}.exceptions WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
       [tenantId, id],
@@ -2985,6 +3032,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
+    await this.lockTenant(tenantId)
     await this.getMovement(tenantId, creditMovementId)
     const [existing] = await this.listRefundLinks({
       tenantId,
@@ -3001,6 +3049,7 @@ class PgTx extends PgReader implements StoreTx {
   }
 
   async insertValuations(batch: readonly NewMovementValuation[]): Promise<void> {
+    await this.lockTenants(batch.map((n) => n.tenantId))
     const now = this.now()
     for (const n of batch) {
       const m = await this.getMovement(n.tenantId, n.movementId)
@@ -3040,25 +3089,39 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
   }
 
   async exportSetMark(tenantId: string, destination: string, lastSeq: number): Promise<void> {
-    const last = (await this.exportListBatches(tenantId, destination)).at(-1)
-    await this.exportClaimBatch({
-      tenantId, destination, number: last === undefined ? 1 : last.number + 1, format: '',
-      firstSeq: (last?.lastSeq ?? 0) + 1, lastSeq, entityId: null, lineCount: 0, totals: {}, checksum: '',
+    await this.transaction(tenantId, async (tx) => {
+      const t = tx as unknown as { readonly run: Run }
+      await t.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant:${this.s}:${tenantId}`])
+      const [lastRow] = await t.run<{ number: string | number; last_seq: string | number }>(
+        `SELECT number, last_seq FROM ${this.s}.export_batches WHERE tenant_id = $1 AND destination = $2 ORDER BY number DESC LIMIT 1`,
+        [tenantId, destination],
+      )
+      const last = lastRow === undefined ? undefined : { number: Number(lastRow.number), lastSeq: Number(lastRow.last_seq) }
+      await t.run(
+        `INSERT INTO ${this.s}.export_batches
+           (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         ON CONFLICT (tenant_id, destination, number) DO NOTHING`,
+        [tenantId, destination, last === undefined ? 1 : last.number + 1, '', (last?.lastSeq ?? 0) + 1, lastSeq,
+          null, 0, JSON.stringify({}), '', this.now()],
+      )
     })
   }
 
   async exportClaimBatch(batch: NewExportBatch): Promise<ExportBatch | null> {
     // A read outside a transaction runs read-only under row-level security, so this needs one.
-    const rows = await this.transaction(batch.tenantId, async (tx) =>
-      (tx as unknown as { readonly run: Run }).run<{ created_at: Date }>(
+    const rows = await this.transaction(batch.tenantId, async (tx) => {
+      const t = tx as unknown as { readonly run: Run }
+      await t.run('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant:${this.s}:${batch.tenantId}`])
+      return t.run<{ created_at: Date }>(
         `INSERT INTO ${this.s}.export_batches
            (tenant_id, destination, number, format, first_seq, last_seq, entity_id, line_count, totals, checksum, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (tenant_id, destination, number) DO NOTHING RETURNING created_at`,
         [batch.tenantId, batch.destination, batch.number, batch.format, batch.firstSeq, batch.lastSeq,
           batch.entityId, batch.lineCount, JSON.stringify(batch.totals), batch.checksum, this.now()],
-      ),
-    )
+      )
+    })
     if (rows.length === 0) return null
     const { tenantId: _tenant, ...rest } = batch
     return {
@@ -3662,10 +3725,9 @@ export class PostgresStore extends PgReader implements MigratableStore, Loadable
         await client.query('SELECT set_config($1, $2, true)', [this.rlsSetting, tenantId])
       }
       if (!dryRun) {
-        // Take the same per-tenant advisory locks other writers use so this
+        // Take the same per-tenant advisory lock other writers use so this
         // tenant cannot race its own removal while other tenants write freely.
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:events:${this.s}:${tenantId}`])
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:journal-period:${this.s}:${tenantId}`])
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`nostro:tenant:${this.s}:${tenantId}`])
       }
 
       const watchedRows = (

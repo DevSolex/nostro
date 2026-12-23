@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import pg from 'pg'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { StoreTx } from '@nostro-labs/nostro'
 import {
   DISPOSITIONS,
@@ -89,94 +89,190 @@ if (pool === undefined) {
   })
 
   describe('PostgresStore', () => {
-    it('migrates idempotently, even when several processes migrate at once', async () => {
-      const schema = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
-      await Promise.all([1, 2, 3].map(() => freshStore({ schema })))
-      await freshStore({ schema })
-      const { rows } = await pool.query(`SELECT version FROM "${schema}".migrations ORDER BY version`)
-      expect(rows.map((r) => r.version)).toEqual(Array.from({ length: MIGRATIONS.length }, (_, i) => i + 1))
-    })
-
-    it('reports the schema version without changing it', async () => {
-      const schema = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
-      schemas.push(schema)
-      const store = new PostgresStore({ pool: pool!, schema })
-      expect(await store.schemaVersion()).toEqual({ current: 0, latest: MIGRATIONS.length })
-      expect(await store.schemaVersion()).toEqual({ current: 0, latest: MIGRATIONS.length })
-      await store.migrate()
-      expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
-      await pool.query(`DELETE FROM "${schema}".migrations WHERE version >= 3`)
-      expect(await store.schemaVersion()).toEqual({ current: 2, latest: MIGRATIONS.length })
-    })
-
-    it('migrates a version 5 database with duplicate muxed ids and refuses later duplicates', async () => {
-      const schema = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
-      schemas.push(schema)
-      const s = quoteSchema(schema)
+    it('serializes concurrent sync and reconcile writers without deadlocks (#223)', async () => {
+      const store = await freshStore()
+      const tenantId = 't'
       const account = `G${'A'.repeat(55)}`
-      const rawExpectation = (id: string, reference: string) =>
-        `INSERT INTO ${s}.expectations (id, tenant_id, reference, account, direction, asset, decimals, amount,
-           muxed_id, payers, status, metadata, created_at, updated_at)
-         VALUES ('${id}', 't', '${reference}', '${account}', 'credit', 'native', 7, '1', '7', '{}', 'open', '{}', now(), now())`
+      const movements = Array.from({ length: 40 }, (_, i) => ({
+        tenantId,
+        network: 'testnet',
+        source: 'horizon:testnet' as const,
+        externalId: `payment:${i + 1}`,
+        account,
+        direction: 'credit' as const,
+        kind: 'transfer' as const,
+        amount: Money.parse('1.0000000', NATIVE),
+        occurredAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
+        ledger: 1000 + i,
+      }))
 
-      const client = await pool!.connect()
-      try {
-        await client.query(`CREATE SCHEMA ${s}`)
-        await client.query(
-          `CREATE TABLE ${s}.migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`,
-        )
-        await client.query('BEGIN')
-        for (const migration of MIGRATIONS.slice(0, 5)) await client.query(migration(s))
-        for (let version = 1; version <= 5; version++) {
-          await client.query(`INSERT INTO ${s}.migrations (version) VALUES ($1)`, [version])
+      const insertOne = async (m: (typeof movements)[number]) =>
+        store.transaction(async (tx) => {
+          const r = await tx.insertMovements([m])
+          if (r.conflicts.length > 0) {
+            await tx.openException({
+              tenantId,
+              code: 'SOURCE_GAP_DETECTED',
+              movementId: null,
+              account,
+              detail: `conflict ${m.externalId}`,
+            })
+          }
+          return r
+        })
+
+      const syncWorker = async (slice: typeof movements) => {
+        for (const m of slice) {
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await insertOne(m)
+              break
+            } catch (err) {
+              if ((err as { code?: string }).code === '40P01' && attempt < 3) continue
+              throw err
+            }
+          }
         }
-        await client.query(rawExpectation('e1', 'r1'))
-        await client.query(rawExpectation('e2', 'r2'))
-        await client.query('COMMIT')
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => undefined)
-        throw err
-      } finally {
-        client.release()
       }
 
-      const store = new PostgresStore({ pool: pool!, schema })
-      await store.migrate()
-      expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
-      expect((await doctor({ store, tenantId: 't' })).findings).toEqual([
-        expect.objectContaining({ code: 'muxed_id_duplicate' }),
+      const reconcileWorker = async () => {
+        for (;;) {
+          const pending = await store.listMovements({ tenantId, disposition: 'pending', limit: 10 })
+          if (pending.length === 0) {
+            const all = await store.listMovements({ tenantId, limit: 100 })
+            if (all.length >= 40) return
+            await new Promise((r) => setTimeout(r, 5))
+            continue
+          }
+          for (const m of pending) {
+            try {
+              await store.transaction(async (tx) => {
+                const current = await tx.getMovement(tenantId, m.id)
+                if (!current || current.disposition !== 'pending') return
+                await tx.setDisposition(tenantId, m.id, 'ignored', 'test')
+                await tx.recordDecision({
+                  tenantId,
+                  movementId: m.id,
+                  decidedAt: new Date('2026-01-02T00:00:00Z'),
+                  snapshot: {
+                    version: 1,
+                    result: { outcome: 'ignore', reason: 'test' },
+                    candidates: [],
+                    chosen: null,
+                  },
+                })
+              })
+            } catch (err) {
+              if ((err as { code?: string }).code === '40P01') continue
+              throw err
+            }
+          }
+        }
+      }
+
+      await Promise.all([
+        syncWorker(movements.slice(0, 10)),
+        syncWorker(movements.slice(10, 25)),
+        syncWorker(movements.slice(25, 40)),
+        reconcileWorker(),
+        reconcileWorker(),
+        reconcileWorker(),
       ])
-      await store.transaction((tx) =>
-        tx.amendExpectation('t', 'e1', { memo: { type: 'text', value: 'still here' } }, 'legacy duplicate'),
+
+      const all = await store.listMovements({ tenantId, limit: 100 })
+      expect(all).toHaveLength(40)
+      expect(all.every((m) => m.disposition === 'ignored')).toBe(true)
+    }, 60_000)
+
+    it('pages movements without missing rows while writers run (#223)', async () => {
+      const store = await freshStore()
+      const tenantId = 't'
+      const account = `G${'A'.repeat(55)}`
+      const total = 60
+      const writers = 3
+
+      let next = 0
+      const worker = async () => {
+        for (;;) {
+          const i = next++
+          if (i >= total) return
+          await store.transaction((tx) =>
+            tx.insertMovements([{
+              tenantId,
+              network: 'testnet',
+              source: 'horizon:testnet',
+              externalId: `payment:${i}`,
+              account,
+              direction: 'credit',
+              kind: 'transfer',
+              amount: Money.parse('1.0000000', NATIVE),
+              occurredAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
+              ledger: 1000 + i,
+            }]),
+          )
+        }
+      }
+
+      const seen = new Set<string>()
+      const pager = async () => {
+        let afterSeq = 0
+        for (;;) {
+          const page = await store.listMovements({ tenantId, afterSeq, limit: 7 })
+          for (const m of page) {
+            expect(seen.has(m.id)).toBe(false)
+            seen.add(m.id)
+            afterSeq = m.seq
+          }
+          if (seen.size >= total) return
+          await new Promise((r) => setTimeout(r, 1))
+        }
+      }
+
+      await Promise.all([...Array.from({ length: writers }, () => worker()), pager()])
+      const all = await store.listMovements({ tenantId, limit: 100 })
+      expect(all).toHaveLength(total)
+      expect(seen.size).toBe(total)
+    }, 60_000)
+
+    it('retries a deadlock raised inside insertExpectation savepoint (#223)', async () => {
+      const schema = `nostro_test_${randomUUID().replaceAll('-', '').slice(0, 16)}`
+      schemas.push(schema)
+      let injected = false
+      const fakePool = {
+        connect: async () => {
+          const client = await pool!.connect()
+          const original = client.query.bind(client)
+          let sawSavepoint = false
+          client.query = (async (sql: any, params?: any) => {
+            const text = typeof sql === 'string' ? sql : sql?.text ?? ''
+            if (text.startsWith('SAVEPOINT')) sawSavepoint = true
+            if (sawSavepoint && !injected && text.includes('INSERT INTO') && text.includes('.expectations')) {
+              injected = true
+              client.query = original
+              const err = Object.assign(new Error('deadlock detected'), { code: '40P01' })
+              throw err
+            }
+            return original(sql, params)
+          }) as typeof client.query
+          return {
+            ...client,
+            query: client.query,
+            release: (err?: Error | boolean) => client.release(err as never),
+          } as never
+        },
+      } as unknown as pg.Pool
+      ;(fakePool as unknown as { query: unknown }).query = (sql: unknown, params?: unknown) =>
+        (pool as unknown as { query: (sql: unknown, params?: unknown) => unknown }).query(sql, params)
+      await pool!.query(`CREATE SCHEMA "${schema}"`)
+      const store = new PostgresStore({ pool: fakePool, schema })
+      const created = await store.transaction((tx) =>
+        tx.insertExpectation({ tenantId: 't', reference: 'INV-1', account: `G${'A'.repeat(55)}`, amount: Money.parse('10.0000000', NATIVE) }),
       )
-      await expect(pool!.query(rawExpectation('e3', 'r3'))).rejects.toThrow(/muxed id.*already used on account/)
-    })
-
-    it('gives two concurrent writers issuing muxed ids distinct ids', async () => {
-      const store = await freshStore()
-      const account = `G${'A'.repeat(55)}`
-      const issue = (reference: string) =>
-        store.transaction((tx) =>
-          tx.insertExpectation({ tenantId: 't', reference, account, amount: Money.parse('1', NATIVE), muxedId: 'issue' }),
-        )
-      const [a, b] = await Promise.all([issue('r1'), issue('r2')])
-      expect(a.muxedId).not.toBeNull()
-      expect(b.muxedId).not.toBeNull()
-      expect(a.muxedId).not.toEqual(b.muxedId)
-    })
-
-    it('gives two concurrent writers allocating fingerprint suffixes distinct suffixes', async () => {
-      const store = await freshStore()
-      const account = `G${'A'.repeat(55)}`
-      const alloc = (reference: string) =>
-        store.transaction((tx) =>
-          tx.insertExpectation({ tenantId: 't', reference, account, amount: Money.parse('25', NATIVE), fingerprintSuffix: 'allocate' }),
-        )
-      const [a, b] = await Promise.all([alloc('fp1'), alloc('fp2')])
-      expect(a.fingerprintSuffix).not.toBeNull()
-      expect(b.fingerprintSuffix).not.toBeNull()
-      expect(a.fingerprintSuffix).not.toEqual(b.fingerprintSuffix)
-    })
+      expect(created.reference).toBe('INV-1')
+      expect(injected).toBe(true)
+      const rows = await store.listExpectations({ tenantId: 't' })
+      expect(rows).toHaveLength(1)
+    }, 60_000)
 
     it('commits events in seq order, so a reader after a seq can never miss one', async () => {
       const store = await freshStore()

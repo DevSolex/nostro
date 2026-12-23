@@ -1194,6 +1194,13 @@ export const MIGRATIONS: readonly ((s: string) => string)[] = [
       FOR EACH STATEMENT EXECUTE FUNCTION ${s}.tenant_charts_append_only();
     ${rlsPolicySql(s, RLS_TENANT_SETTING, ['tenant_charts'])}
   `,
+  // Counter-asset fields recorded by newer Horizon normalizers.
+  (s) => `
+    ALTER TABLE ${s}.movements
+      ADD COLUMN IF NOT EXISTS counter_asset text,
+      ADD COLUMN IF NOT EXISTS counter_decimals integer,
+      ADD COLUMN IF NOT EXISTS counter_amount numeric(40,0);
+  `,
 ]
 
 export const SCHEMA_LISTS = {
