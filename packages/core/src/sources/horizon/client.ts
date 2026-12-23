@@ -219,13 +219,13 @@ export class HorizonClient {
     path: string,
     query: Readonly<Record<string, QueryValue>> = {},
   ): Promise<Page<T>> {
-    const { body, latestLedger } = await this.request(this.url(path, query))
+    const { body } = await this.request(this.url(path, query))
     const records = (body as { _embedded?: { records?: T[] } })._embedded?.records
     if (!Array.isArray(records)) {
       throw new HorizonError(`Expected a collection from ${path}`, 200, null, null, false)
     }
     const last = records[records.length - 1]
-    return { records, lastCursor: last === undefined ? null : last.paging_token, latestLedger }
+    return { records, lastCursor: last === undefined ? null : last.paging_token }
   }
 
   private async request(url: string): Promise<Resource<unknown>> {
