@@ -64,7 +64,7 @@ describe('wallet health checks and CAP-33 reserves (#181)', () => {
 
     const events = await store.listEvents({ tenantId: T })
     const openedEv = events.find((e) => e.type === 'exception.opened')
-    expect((outboxEventJson(openedEv!) as { data: { exception: { evidence: { problem: string } } } }).data.exception.evidence.problem).toBe('frozen')
+    expect((outboxEventJson(openedEv!) as unknown as { data: { exception: { evidence: { problem: string } } } }).data.exception.evidence.problem).toBe('frozen')
 
     hz.accounts.set(ACCOUNT, {
       id: ACCOUNT,

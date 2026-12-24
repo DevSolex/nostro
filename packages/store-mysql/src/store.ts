@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import mysql from 'mysql2/promise'
 import type { Pool, PoolConnection } from 'mysql2/promise'
 import type { ResultSetHeader, RowDataPacket } from 'mysql2'
@@ -56,7 +56,6 @@ import type {
   MovementConfirmationQuery,
   MovementConflict,
   MovementQuery,
-  AssetId,
   DiscoveryRule,
   NewDiscoveryRule,
   WalletLimit,
@@ -120,6 +119,7 @@ import {
   refundLinkFromRow,
   postAccrual,
   Money,
+  parseAsset,
   ConstraintError,
   NotFoundError,
   TransactionClosedError,
@@ -1290,6 +1290,9 @@ const toSyncState = (r: SyncDbRow): SyncStateRow => ({
   lastErrorAt: r.last_error_at,
 })
 
+const tenantLockKey = (schema: string, tenantId: string): string =>
+  createHash('sha256').update(`nostro:tenant:${schema}:${tenantId}`).digest('hex')
+
 const errorInfo = (err: unknown): { errno: number | undefined; code: string | undefined; message: string } => {
   const e = err as { errno?: number; code?: string; message?: string }
   return { errno: e.errno, code: e.code, message: e.message ?? String(err) }
@@ -1308,7 +1311,6 @@ const isDeadlock = (err: unknown): boolean => {
 class MysqlTx extends MysqlReader implements StoreTx {
   private open = true
   private savepoints = 0
-  private readonly periodLocks = new Set<string>()
   private readonly tenantLocks = new Set<string>()
 
   constructor(
@@ -1336,18 +1338,26 @@ class MysqlTx extends MysqlReader implements StoreTx {
     this.open = false
   }
 
-  private async lockTenant(key: string): Promise<void> {
-    if (this.tenantLocks.has(key)) return
-    await this.run(`INSERT IGNORE INTO ${this.s}.event_locks (lock_key) VALUES (?)`, [key])
-    await this.run(`SELECT lock_key FROM ${this.s}.event_locks WHERE lock_key = ? FOR UPDATE`, [key])
-    this.tenantLocks.add(key)
+  private async lockTenants(tenantIds: readonly string[]): Promise<void> {
+    for (const tenantId of [...new Set(tenantIds)].sort()) {
+      if (this.tenantLocks.has(tenantId)) continue
+      const key = tenantLockKey(this.s, tenantId)
+      await this.run(
+        `INSERT INTO ${this.s}.event_locks (lock_key) VALUES (?)
+         ON DUPLICATE KEY UPDATE lock_key = lock_key`,
+        [key],
+      )
+      await this.run(`SELECT lock_key FROM ${this.s}.event_locks WHERE lock_key = ? FOR UPDATE`, [key])
+      this.tenantLocks.add(tenantId)
+    }
+  }
+
+  private async lockTenant(tenantId: string): Promise<void> {
+    await this.lockTenants([tenantId])
   }
 
   async lockJournalPeriod(tenantId: string): Promise<JournalPeriod | null> {
-    if (!this.periodLocks.has(tenantId)) {
-      await this.lockTenant(`nostro:journal-period:${this.s}:${tenantId}`)
-      this.periodLocks.add(tenantId)
-    }
+    await this.lockTenant(tenantId)
     return this.getJournalPeriod(tenantId)
   }
 
@@ -1384,10 +1394,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   private async emitAll(events: readonly NewOutboxEvent[]): Promise<void> {
     if (events.length === 0) return
-    const tenants = [...new Set(events.map((e) => e.tenantId))].sort()
-    for (const tenantId of tenants) {
-      await this.lockTenant(`nostro:events:${this.s}:${tenantId}`)
-    }
+    await this.lockTenants(events.map((e) => e.tenantId))
     const now = this.now()
     const rows = events.map((event) => [
       this.ids(),
@@ -1414,6 +1421,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   override async getExpectation(tenantId: string, id: string, lock = false): Promise<Expectation | null> {
     if (!lock) return super.getExpectation(tenantId, id)
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ExpectationRow>(
       `SELECT * FROM ${this.s}.expectations WHERE tenant_id = ? AND id = ? FOR UPDATE`,
       [tenantId, id],
@@ -1428,7 +1436,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   override async getMovement(tenantId: string, id: string): Promise<Movement | null> {
-    await this.lockJournalPeriod(tenantId)
+    await this.lockTenant(tenantId)
     const [row] = await this.run<MovementRow>(
       `SELECT * FROM ${this.s}.movements WHERE tenant_id = ? AND id = ? FOR UPDATE`,
       [tenantId, id],
@@ -1437,10 +1445,12 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   override async getCursor(k: CursorKey): Promise<string | null> {
+    await this.lockTenant(k.tenantId)
     const params = [k.tenantId, k.network, k.source, k.account]
     await this.run(
-      `INSERT IGNORE INTO ${this.s}.cursors (tenant_id, network, source, account, value)
-       VALUES (?, ?, ?, ?, NULL)`,
+      `INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, value)
+       VALUES (?, ?, ?, ?, NULL)
+       ON DUPLICATE KEY UPDATE value = value`,
       params,
     )
     const [row] = await this.run<{ value: string | null }>(
@@ -1453,6 +1463,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async setCursor(k: CursorKey, value: string): Promise<void> {
     checkCursorValue(value)
+    await this.lockTenant(k.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.cursors (tenant_id, network, source, account, value) VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE value = VALUES(value)`,
@@ -1461,6 +1472,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async insertApiKey(input: NewApiKeyRow): Promise<ApiKeyRow> {
+    await this.lockTenant(input.tenantId)
     const savepoint = `nostro_${++this.savepoints}`
     await this.run(`SAVEPOINT ${savepoint}`)
     try {
@@ -1482,6 +1494,8 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async revokeApiKey(id: string, at: Date): Promise<ApiKeyRow> {
+    const [key] = await this.run<{ tenant_id: string }>(`SELECT tenant_id FROM ${this.s}.api_keys WHERE id = ?`, [id])
+    if (key !== undefined) await this.lockTenant(key.tenant_id)
     const [row] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = ? FOR UPDATE`, [id])
     if (row === undefined) throw new NotFoundError('api_key', id)
     if (row.revoked_at === null) {
@@ -1492,6 +1506,8 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async replaceApiKey(id: string, replacedBy: string, expiresAt: Date): Promise<ApiKeyRow> {
+    const [key] = await this.run<{ tenant_id: string }>(`SELECT tenant_id FROM ${this.s}.api_keys WHERE id = ?`, [id])
+    if (key !== undefined) await this.lockTenant(key.tenant_id)
     const [row] = await this.run<ApiKeyDbRow>(`SELECT * FROM ${this.s}.api_keys WHERE id = ? FOR UPDATE`, [id])
     if (row === undefined) throw new NotFoundError('api_key', id)
     await this.run(`UPDATE ${this.s}.api_keys SET replaced_by = ?, expires_at = LEAST(COALESCE(expires_at, ?), ?) WHERE id = ?`, [
@@ -1505,6 +1521,18 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async recordApiKeyUse(uses: readonly { readonly id: string; readonly at: Date }[]): Promise<void> {
+    if (uses.length > 0) {
+      const ids = uses.map(({ id }) => id)
+      const tenants = new Set<string>()
+      for (let i = 0; i < ids.length; i += MAX_MYSQL_BATCH_ROWS) {
+        const chunk = ids.slice(i, i + MAX_MYSQL_BATCH_ROWS)
+        const rows = await this.run<{ tenant_id: string }>(
+          `SELECT DISTINCT tenant_id FROM ${this.s}.api_keys WHERE id IN (?)`, [chunk],
+        )
+        for (const row of rows) tenants.add(row.tenant_id)
+      }
+      await this.lockTenants([...tenants])
+    }
     for (const { id, at } of uses) {
       await this.run(
         `UPDATE ${this.s}.api_keys SET last_used_at = GREATEST(COALESCE(last_used_at, '1970-01-01 00:00:00.000000'), ?) WHERE id = ?`,
@@ -1514,6 +1542,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async insertApiWrite(input: NewApiWriteRow): Promise<ApiWriteRow> {
+    await this.lockTenant(input.tenantId)
     const result = await this.exec(
       `INSERT INTO ${this.s}.api_writes (
          request_id, phase, tenant_id, occurred_at, key_id, key_label,
@@ -1542,6 +1571,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async addWatchedAccount(row: WatchedAccountRow): Promise<WatchedAccountRow> {
+    await this.lockTenant(row.tenantId)
     if (row.source !== 'discovered') {
       await this.exec(`DELETE FROM ${this.s}.ignored_discovered_accounts WHERE tenant_id = ? AND account = ?`, [
         row.tenantId,
@@ -1561,6 +1591,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async removeWatchedAccount(tenantId: string, account: string): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const [existing] = await this.run<{ source: string }>(
       `SELECT source FROM ${this.s}.watched_accounts WHERE tenant_id = ? AND account = ?`,
       [tenantId, account],
@@ -1582,6 +1613,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async addDiscoveryRule(n: NewDiscoveryRule): Promise<DiscoveryRule> {
     assertValidNewDiscoveryRule(n)
+    await this.lockTenant(n.tenantId)
     const now = this.now()
     const [existing] = await this.run<DiscoveryRuleDbRow>(
       `SELECT * FROM ${this.s}.discovery_rules WHERE tenant_id = ? AND sponsor = ?`,
@@ -1607,6 +1639,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async removeDiscoveryRule(tenantId: string, sponsor: string): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const result = await this.exec(
       `DELETE FROM ${this.s}.discovery_rules WHERE tenant_id = ? AND sponsor = ?`,
       [tenantId, sponsor],
@@ -1619,6 +1652,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
     sponsor: string,
     result: { readonly at: Date; readonly count: number; readonly error: string | null },
   ): Promise<DiscoveryRule | null> {
+    await this.lockTenant(tenantId)
     const res = await this.exec(
       `UPDATE ${this.s}.discovery_rules
           SET last_run_at = ?, last_count = ?, last_error = ?, updated_at = ?
@@ -1635,6 +1669,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async setWalletLimit(n: NewWalletLimit): Promise<WalletLimit> {
     assertValidNewWalletLimit(n)
+    await this.lockTenant(n.tenantId)
     const now = this.now()
     await this.exec(
       `INSERT INTO ${this.s}.wallet_limits (id, tenant_id, account, asset, min_decimals, min_amount, max_decimals, max_amount, created_at, updated_at)
@@ -1666,6 +1701,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async removeWalletLimit(tenantId: string, account: string, assetId: AssetId): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const result = await this.exec(
       `DELETE FROM ${this.s}.wallet_limits WHERE tenant_id = ? AND account = ? AND asset = ?`,
       [tenantId, account, assetId],
@@ -1674,6 +1710,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async recordSyncState(state: SyncStateRow): Promise<void> {
+    await this.lockTenant(state.tenantId)
     await this.run(
        `INSERT INTO ${this.s}.sync_state (tenant_id, network, source, account, \`cursor\`, last_attempt_at, last_success_at, caught_up, last_error, last_error_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1696,6 +1733,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async recordDeliveryAttempt(attempt: NewDeliveryAttempt): Promise<DeliveryAttempt> {
+    await this.lockTenant(attempt.tenantId)
     const id = this.ids()
     await this.run(
       `INSERT INTO ${this.s}.webhook_delivery_attempts
@@ -1728,6 +1766,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async setWebhookRetryState(tenantId: string, consumer: string, state: WebhookRetryState): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `INSERT INTO ${this.s}.webhook_retry_states (tenant_id, consumer, consecutive_failures, next_attempt_at, last_failure_reason)
        VALUES (?, ?, ?, ?, ?)
@@ -1740,10 +1779,12 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async clearWebhookRetryState(tenantId: string, consumer: string): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(`DELETE FROM ${this.s}.webhook_retry_states WHERE tenant_id = ? AND consumer = ?`, [tenantId, consumer])
   }
 
   async parkEvent(tenantId: string, consumer: string, eventSeq: number, reason: string): Promise<ParkedEvent> {
+    await this.lockTenant(tenantId)
     const id = this.ids()
     await this.run(
       `INSERT INTO ${this.s}.webhook_parked_events (id, tenant_id, consumer, event_seq, parked_at, parked_reason, refusal_count)
@@ -1755,6 +1796,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async unparkEvent(tenantId: string, consumer: string, eventSeq: number): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq = ?`,
       [tenantId, consumer, eventSeq],
@@ -1762,6 +1804,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async clearParkedEventsBeforeSeq(tenantId: string, consumer: string, seq: number): Promise<void> {
+    await this.lockTenant(tenantId)
     await this.run(
       `DELETE FROM ${this.s}.webhook_parked_events WHERE tenant_id = ? AND consumer = ? AND event_seq < ?`,
       [tenantId, consumer, seq],
@@ -1769,6 +1812,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async setIdempotencyKey(key: IdempotencyKey): Promise<void> {
+    await this.lockTenant(key.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.idempotency_keys (id, tenant_id, fingerprint, status_code, response_body, created_at, expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1785,6 +1829,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async rewindConsumer(input: RewindInput): Promise<Rewind | null> {
+    await this.lockTenant(input.tenantId)
     const key = eventCursorKey(input.tenantId, input.consumer)
     const current = await this.getCursor(key)
     if ((current === null ? 0 : Number(current)) !== input.expectedSeq) return null
@@ -1801,7 +1846,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async pruneEventsBefore(tenantId: string, olderThan: Date): Promise<PruneEventsResult> {
     if (!Number.isFinite(olderThan.getTime())) throw new Error('olderThan must be a valid date')
-    await this.lockTenant(`nostro:events:${this.s}:${tenantId}`)
+    await this.lockTenant(tenantId)
     const [bounds] = await this.run<{ prefix_through: string | number | null; consumer_through: string | number | null }>(
       `SELECT
          COALESCE(
@@ -1845,6 +1890,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async insertEntity(n: NewEntity): Promise<Entity> {
     assertValidNewEntity(n)
+    await this.lockTenant(n.tenantId)
     if (await this.getEntity(n.tenantId, n.id) !== null) {
       throw new ConstraintError('entity_duplicate', `entity ${n.id} already exists in this tenant`)
     }
@@ -1865,6 +1911,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async assignAccountEntity(n: NewAccountEntity): Promise<AccountEntity> {
     assertValidNewAccountEntity(n)
+    await this.lockTenant(n.tenantId)
     if (await this.getEntity(n.tenantId, n.entityId) === null) {
       throw new ConstraintError('entity_unknown', `entity ${n.entityId} does not exist in this tenant`)
     }
@@ -1883,6 +1930,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async linkInternalTransfer(n: NewInternalTransferLink): Promise<InternalTransferLink> {
     assertValidNewInternalTransferLink(n)
+    await this.lockTenant(n.tenantId)
     const a = await this.lockMovement(n.tenantId, n.movementIds[0])
     const b = await this.lockMovement(n.tenantId, n.movementIds[1])
     if (a.network !== n.network || b.network !== n.network) {
@@ -1934,7 +1982,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
     if (typeof input.tenantId !== 'string' || input.tenantId === '') throw new ValidationError('tenantId', 'must be a non-empty string')
     const chart = validateChart(input.chart)
     // Two writers at once queue here, so each gets its own version (issue #213).
-    await this.lockTenant(`nostro:tenant-chart:${this.s}:${input.tenantId}`)
+    await this.lockTenant(input.tenantId)
     const [latest] = await this.run<{ v: number | null }>(
       `SELECT MAX(version) AS v FROM ${this.s}.tenant_charts WHERE tenant_id = ? FOR UPDATE`,
       [input.tenantId],
@@ -1950,6 +1998,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async insertAccountOpening(opening: NewAccountOpening): Promise<AccountOpening> {
     assertValidNewAccountOpening(opening)
+    await this.lockTenant(opening.tenantId)
     if (await this.getAccountOpening(opening.tenantId, opening.network, opening.account) !== null) {
       throw new ConstraintError('account_opening_duplicate', `${opening.network}:${opening.account} already has an opening`)
     }
@@ -1992,6 +2041,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async insertMovementSourceRecords(records: readonly MovementSourceRecord[]): Promise<void> {
+    await this.lockTenants(records.map((r) => r.tenantId))
     for(const r of records){
       const movement=await this.getMovement(r.tenantId,r.movementId)
       if(movement===null||movement.network!==r.network) throw new Error('source record movement is missing or outside its tenant/network')
@@ -2007,6 +2057,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   async insertMovements(batch: readonly NewMovement[]): Promise<InsertMovementsResult> {
     batch.forEach(assertValidNewMovement)
     if (batch.length === 0) return { inserted: [], duplicates: [], conflicts: [] }
+    await this.lockTenants(batch.map((m) => m.tenantId))
 
     const unique: { ordinal: number; movement: NewMovement; id: string }[] = []
     const seen = new Set<string>()
@@ -2202,6 +2253,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
     options?: { readonly announce?: boolean },
   ): Promise<ClaimableUpsertResult> {
     assertValidNewClaimableBalance(n)
+    await this.lockTenant(n.tenantId)
     const at = this.now()
     const existing = await this.getClaimableBalance(n.tenantId, n.network, n.balanceId)
     if (existing !== null && existing.status !== 'waiting') {
@@ -2259,6 +2311,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
     balanceId: string,
     status: ClaimableStatus,
   ): Promise<ClaimableBalance> {
+    await this.lockTenant(tenantId)
     const result = await this.exec(
       `UPDATE ${this.s}.claimable_balances SET status = ?, updated_at = ?
        WHERE tenant_id = ? AND network = ? AND balance_id = ?`,
@@ -2274,6 +2327,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async recordMovementConfirmation(n: NewMovementConfirmation): Promise<MovementConfirmation> {
     assertValidConfirmationStatus(n.status)
+    await this.lockTenant(n.tenantId)
     if (await this.getMovement(n.tenantId, n.movementId) === null) {
       throw new NotFoundError('movement', n.movementId)
     }
@@ -2304,6 +2358,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
     disposition: Disposition,
     reason?: string,
   ): Promise<Movement> {
+    await this.lockTenant(tenantId)
     const m = await this.lockMovement(tenantId, movementId)
     const allocations = await this.listAllocations({ tenantId, movementId })
     const exceptions = await this.listExceptions({ tenantId, movementId })
@@ -2320,6 +2375,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async insertSchedule(n: NewSchedule): Promise<Schedule> {
+    await this.lockTenant(n.tenantId)
     const [memoType, memoValue, memoText] = memoColumns(n.memo ?? null)
     const now = this.now()
     const id = this.ids()
@@ -2335,6 +2391,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async advanceSchedule(tenantId: string, id: string, through: Date): Promise<boolean> {
+    await this.lockTenant(tenantId)
     const [row] = await this.run<ScheduleRow>(
       `SELECT * FROM ${this.s}.schedules WHERE tenant_id = ? AND id = ? FOR UPDATE`, [tenantId, id],
     )
@@ -2345,6 +2402,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async endSchedule(tenantId: string, id: string, endedAt: Date): Promise<Schedule> {
+    await this.lockTenant(tenantId)
     const result = await this.exec(
       `UPDATE ${this.s}.schedules SET ended_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
       [endedAt, this.now(), tenantId, id],
@@ -2355,6 +2413,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async recordDecision(n: NewDecisionSnapshot): Promise<DecisionRecord> {
+    await this.lockTenant(n.tenantId)
     await this.run(
       `INSERT INTO ${this.s}.decisions (tenant_id, movement_id, decided_at, snapshot)
        VALUES (?, ?, ?, ?)
@@ -2379,6 +2438,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
       }
     }
     if (batch.length === 0) return []
+    await this.lockTenants(batch.map((n) => n.tenantId))
 
     const seenRefs = new Set<string>()
     for (let i = 0; i < batch.length; i++) {
@@ -2426,9 +2486,6 @@ class MysqlTx extends MysqlReader implements StoreTx {
       const sortedAccounts = [...muxedAccounts.values()].sort((a, b) =>
         `${a.tenantId}\0${a.account}`.localeCompare(`${b.tenantId}\0${b.account}`),
       )
-      for (const a of sortedAccounts) {
-        await this.lockTenant(`nostro:muxed:${this.s}:${a.tenantId}:${a.account}`)
-      }
       if (batch.some((n) => n.muxedId === 'issue')) {
         const tuples = tupleIn(sortedAccounts.map((a) => [a.tenantId, a.account]))
         const rows = await this.run<{ tenant_id: string; account: string; max: string | null }>(
@@ -2470,9 +2527,6 @@ class MysqlTx extends MysqlReader implements StoreTx {
       const sortedBuckets = [...fpBuckets.values()].sort((a, b) =>
         `${a.tenantId}\0${a.account}\0${a.asset}`.localeCompare(`${b.tenantId}\0${b.account}\0${b.asset}`),
       )
-      for (const b of sortedBuckets) {
-        await this.lockTenant(`nostro:fingerprint:${this.s}:${b.tenantId}:${b.account}:${b.asset}`)
-      }
       const tuples = tupleIn(sortedBuckets.map((b) => [b.tenantId, b.account, b.asset]))
       // Open and part-paid invoices hold their suffix, and their amount (or what is left of it)
       // must not be reachable by a new fingerprinted amount (#186).
@@ -2661,6 +2715,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async amendExpectation(tenantId: string, id: string, changes: ExpectationChanges, reason: string): Promise<Expectation> {
+    await this.lockTenant(tenantId)
     const e = await this.lockExpectation(tenantId, id)
     const allocations = await this.listAllocations({
       tenantId,
@@ -2668,7 +2723,6 @@ class MysqlTx extends MysqlReader implements StoreTx {
     })
     let muxedIdTaken = false
     if (changes.muxedId !== undefined && changes.muxedId !== e.muxedId && changes.muxedId !== null) {
-      await this.lockTenant(`nostro:muxed:${this.s}:${tenantId}:${e.account}`)
       const rows = await this.run<{ id: string }>(`SELECT id FROM ${this.s}.expectations WHERE tenant_id = ? AND account = ? AND muxed_id = ? AND id <> ?`, [tenantId, e.account, changes.muxedId.toString(), id])
       muxedIdTaken = rows.length > 0
     }
@@ -2724,6 +2778,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async reverseAllocation(tenantId: string, id: string, reason: string): Promise<Allocation> {
+    await this.lockTenant(tenantId)
     const { movement, allocation } = await reversalInputs(this, tenantId, id, reason)
     const e = await this.lockExpectation(tenantId, allocation.expectationId)
     const now = this.now()
@@ -2738,6 +2793,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async allocate(n: NewAllocation): Promise<Allocation> {
     assertValidNewAllocation(n)
+    await this.lockTenant(n.tenantId)
     const m = await this.lockMovement(n.tenantId, n.movementId)
     const e = await this.lockExpectation(n.tenantId, n.expectationId)
     const status = checkAllocation(
@@ -2785,6 +2841,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async postJournalEntry(n: NewJournalEntry): Promise<JournalEntry> {
     assertValidNewJournalEntry(n)
+    await this.lockTenant(n.tenantId)
     const period = await this.lockJournalPeriod(n.tenantId)
     const movement = n.movementId == null ? null : await this.lockMovement(n.tenantId, n.movementId)
     if (n.reversesEntryId != null) {
@@ -2899,6 +2956,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
 
   async openException(n: NewException): Promise<ExceptionRecord> {
     assertValidNewException(n)
+    await this.lockTenant(n.tenantId)
     if (n.movementId != null && (await this.getMovement(n.tenantId, n.movementId)) === null) {
       throw new NotFoundError('movement', n.movementId)
     }
@@ -2933,6 +2991,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async resolveException(tenantId: string, id: string, resolution: Resolution): Promise<ExceptionRecord> {
+    await this.lockTenant(tenantId)
     const [current] = await this.run<ExceptionRow>(
       `SELECT * FROM ${this.s}.exceptions WHERE tenant_id = ? AND id = ? FOR UPDATE`,
       [tenantId, id],
@@ -2955,6 +3014,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async linkRefund(tenantId: string, creditMovementId: string, refundMovementId: string): Promise<RefundLink> {
+    await this.lockTenant(tenantId)
     await this.getMovement(tenantId, creditMovementId)
     const [existing] = await this.listRefundLinks({
       tenantId,
@@ -2976,6 +3036,7 @@ class MysqlTx extends MysqlReader implements StoreTx {
   }
 
   async insertValuations(batch: readonly NewMovementValuation[]): Promise<void> {
+    await this.lockTenants(batch.map((n) => n.tenantId))
     const now = this.now()
     for (const n of batch) {
       const m = await this.getMovement(n.tenantId, n.movementId)
@@ -3556,14 +3617,13 @@ export class MysqlStore extends MysqlReader implements MigratableStore, Loadable
       await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
       await conn.query('START TRANSACTION')
       if (!dryRun) {
-        const lockKeys = [
-          `nostro:events:${this.s}:${tenantId}`,
-          `nostro:journal-period:${this.s}:${tenantId}`,
-        ]
-        for (const k of lockKeys) {
-          await conn.query(`INSERT IGNORE INTO ${this.s}.event_locks (lock_key) VALUES (?)`, [k])
-          await conn.query(`SELECT lock_key FROM ${this.s}.event_locks WHERE lock_key = ? FOR UPDATE`, [k])
-        }
+        const key = tenantLockKey(this.s, tenantId)
+        await conn.query(
+          `INSERT INTO ${this.s}.event_locks (lock_key) VALUES (?)
+           ON DUPLICATE KEY UPDATE lock_key = lock_key`,
+          [key],
+        )
+        await conn.query(`SELECT lock_key FROM ${this.s}.event_locks WHERE lock_key = ? FOR UPDATE`, [key])
       }
 
       const [watchedRows] = await conn.query<RowDataPacket[]>(

@@ -6,6 +6,9 @@ import type { StoreTx } from '@nostro-labs/nostro'
 import {
   DISPOSITIONS,
   EVENT_TYPES,
+  asset,
+  doctor,
+  reconcile,
   EXCEPTION_CODES,
   EXPECTATION_STATUSES,
   JOURNAL_ENTRY_KINDS,
@@ -103,7 +106,7 @@ if (admin === undefined) {
       expect(await store.schemaVersion()).toEqual({ current: MIGRATIONS.length, latest: MIGRATIONS.length })
       await admin.query(`DELETE FROM ${quote(database)}.migrations WHERE version >= 3`)
       expect(await store.schemaVersion()).toEqual({ current: 2, latest: MIGRATIONS.length })
-    })
+    }, 30_000)
 
     it('gives two concurrent writers allocating fingerprint suffixes distinct suffixes', async () => {
       const store = await freshStore()
@@ -117,6 +120,145 @@ if (admin === undefined) {
       expect(b.fingerprintSuffix).not.toBeNull()
       expect(a.fingerprintSuffix).not.toEqual(b.fingerprintSuffix)
     })
+
+    it('serializes 16 writers on one tenant with a single hashed lock row', async () => {
+      const store = await freshStore()
+      const database = (store as unknown as { database: string }).database
+      const account = `G${'A'.repeat(55)}`
+      const writes = Array.from({ length: 16 }, (_, worker) =>
+        Array.from({ length: 20 }, (_, i) =>
+          store.transaction((tx) =>
+            tx.insertExpectation({
+              tenantId: 't',
+              reference: `LOCK-${worker}-${i}`,
+              account,
+              amount: Money.parse('1', NATIVE),
+            }),
+          ),
+        ),
+      )
+      const created = await Promise.all(writes.flat())
+      expect(created).toHaveLength(320)
+      expect(await store.listExpectations({ tenantId: 't' })).toHaveLength(320)
+      const [locks] = await admin!.query<RowDataPacket[]>(
+        `SELECT lock_key FROM ${quote(database)}.event_locks`,
+      )
+      expect(locks).toHaveLength(1)
+      expect(String(locks![0]!.lock_key)).toMatch(/^[0-9a-f]{64}$/)
+    }, 30_000)
+
+    it('gives distinct fingerprint suffixes when the lock name is longer than 191 characters', async () => {
+      const store = await freshStore()
+      const tenantId = `t${'x'.repeat(160)}`
+      const account = `G${'A'.repeat(55)}`
+      const twelveLetterAsset = asset('TWELVELETTER', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
+      const allocate = (reference: string) =>
+        store.transaction((tx) =>
+          tx.insertExpectation({
+            tenantId,
+            reference,
+            account,
+            amount: Money.parse('25', twelveLetterAsset),
+            fingerprintSuffix: 'allocate',
+          }),
+        )
+      const [a, b] = await Promise.all([allocate('LONG-1'), allocate('LONG-2')])
+      expect(a.fingerprintSuffix).not.toBeNull()
+      expect(b.fingerprintSuffix).not.toBeNull()
+      expect(a.fingerprintSuffix).not.toEqual(b.fingerprintSuffix)
+    }, 30_000)
+
+    it('runs eight reconcilers on one tenant without errors or doctor findings', async () => {
+      const store = await freshStore()
+      const tenantId = 't'
+      const account = `G${'A'.repeat(55)}`
+      const payer = `G${'B'.repeat(55)}`
+      const usdc = asset('USDC', 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
+      await store.transaction((tx) =>
+        tx.insertExpectation({
+          tenantId,
+          reference: 'RECONCILE-8',
+          account,
+          amount: Money.parse('200', usdc),
+          muxedId: 99n,
+        }),
+      )
+      for (let i = 0; i < 100; i++) {
+        await store.transaction((tx) =>
+          tx.insertMovements([{
+            tenantId,
+            network: 'testnet',
+            source: 'horizon',
+            externalId: `reconcile-${i}`,
+            account,
+            direction: 'credit',
+            kind: 'transfer',
+            amount: Money.parse('2', usdc),
+            counterparty: payer,
+            muxedId: 99n,
+            ledger: 1_000 + i,
+            txHash: i.toString(16).padStart(64, '0'),
+            operationId: `op-${i}`,
+            occurredAt: new Date('2026-10-01T12:00:00Z'),
+          }]),
+        )
+      }
+      const results = await Promise.all(Array.from({ length: 8 }, () => reconcile({ store, tenantId })))
+      expect(results.map((r) => r.errors).flat()).toEqual([])
+      expect(results.reduce((sum, r) => sum + r.processed, 0)).toBe(100)
+      const check = await doctor({ store, tenantId })
+      expect(check.findings).toEqual([])
+    }, 60_000)
+
+    it('numbers movements under the tenant lock so paging with afterSeq misses none', async () => {
+      const store = await freshStore()
+      const account = `G${'A'.repeat(55)}`
+      const movement = (externalId: string, tenantId: string) => ({
+        tenantId,
+        network: 'testnet',
+        source: 'horizon',
+        externalId,
+        account,
+        direction: 'credit' as const,
+        kind: 'transfer' as const,
+        amount: Money.parse('10', NATIVE),
+        ledger: 1,
+        occurredAt: new Date('2026-10-01T00:00:00Z'),
+      })
+      let release!: () => void
+      const held = new Promise<void>((r) => (release = r))
+      let written!: () => void
+      const inserted = new Promise<void>((r) => (written = r))
+      const slow = store.transaction(async (tx) => {
+        await tx.insertMovements([movement('slow', 't')])
+        written()
+        await held
+      })
+      await inserted
+      let fastDone = false
+      const fast = store.transaction((tx) => tx.insertMovements([movement('fast', 't')])).then(() => {
+        fastDone = true
+      })
+      await store.transaction((tx) => tx.insertMovements([movement('elsewhere', 'u')]))
+      await new Promise((r) => setTimeout(r, 200))
+      expect(fastDone).toBe(false)
+      const pageAll = async () => {
+        const seen: string[] = []
+        let afterSeq = 0
+        for (;;) {
+          const page = await store.listMovements({ tenantId: 't', afterSeq, limit: 1 })
+          if (page.length === 0) return seen
+          for (const m of page) {
+            seen.push(m.externalId)
+            afterSeq = m.seq
+          }
+        }
+      }
+      expect(await pageAll()).toEqual([])
+      release()
+      await Promise.all([slow, fast])
+      expect(await pageAll()).toEqual(['slow', 'fast'])
+    }, 30_000)
 
     it('commits events in seq order, so a reader after a seq can never miss one', async () => {
       const store = await freshStore()

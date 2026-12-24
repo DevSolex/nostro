@@ -27,6 +27,8 @@ export interface HorizonEffect {
   readonly asset_type?: string
   readonly asset_code?: string
   readonly asset_issuer?: string
+  /** Canonical asset id on effects that report one directly. */
+  readonly asset?: string
   readonly amount?: string
   // claimable_balance_claimant: the balance the credit settled
   readonly balance_id?: string

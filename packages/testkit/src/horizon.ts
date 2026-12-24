@@ -48,7 +48,6 @@ export class FakeHorizon {
   baseReserveInStroops = 5_000_000
   /** Oldest ledger whose history is still kept. 0 means no retention window. */
   elderLedger = 0
-  networkPassphrase = 'Test SDF Network ; September 2015'
   claimableBalances: HorizonClaimableBalance[] = []
   claimableOperations = new Map<string, HorizonOperation[]>()
   gone = new Set<string>()
@@ -92,7 +91,6 @@ export class FakeHorizon {
     let m: RegExpMatchArray | null
     if (url.pathname === '/') {
       return respond({
-        network_passphrase: this.networkPassphrase,
         history_elder_ledger: this.elderLedger,
         history_latest_ledger: this.latestLedger,
         ingest_latest_ledger: this.latestLedger,

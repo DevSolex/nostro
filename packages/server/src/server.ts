@@ -434,7 +434,7 @@ function toNewSchedule(tenantId: string, b: ScheduleBody): NewSchedule {
     throw err
   }
   let amount: Money
-  try { amount = Money.parse(b.amount, resolved.asset, resolved.decimals) } catch (err) {
+  try { amount = Money.parse(b.amount, asset) } catch (err) {
     if (err instanceof PrecisionError) throw invalid(`amount: ${err.message}`)
     throw err
   }
@@ -900,7 +900,7 @@ export function createServer(options: ServerOptions): FastifyInstance {
           preValidation: async (request) => onlyStrings({ ...(request.body as object | null), cadence: undefined }, ''),
         },
         async (request, reply) => {
-          const input = await toNewSchedule(store, request.tenantId, request.body)
+          const input = toNewSchedule(request.tenantId, request.body)
           const created = await store.transaction((tx) => tx.insertSchedule(input))
           return reply.code(201).header('location', `/v1/schedules/${created.id}`).send(scheduleJson(created))
         },
