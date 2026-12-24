@@ -1,12 +1,13 @@
 /**
  * `nostro report <kind> [options]`
  *
- * Supported sub-commands (issues #56, #57 and #218):
+ * Supported sub-commands (issues #56, #57, #218 and #222):
  *   trial-balance   Per-account, per-asset totals and net balances
  *   ledger          Account ledger with opening balance and running total
  *   balance-sheet   Assets, liabilities, equity and current earnings
  *   income          Income and expense accounts for a period
  *   intercompany    Balances between the tenant's entities, pair by pair
+ *   holdings        Wallet holdings with cost, closing price and unrealised gain
  */
 import {
   accountLedger,
@@ -17,6 +18,8 @@ import {
   reportChanges,
   costBasis,
   costBasisJson,
+  holdings,
+  holdingsJson,
   trialBalanceJson,
   accountLedgerJson,
   balanceSheetJson,
@@ -35,7 +38,7 @@ import {
 import type { CostBasisMethod, AssetId, OpeningCosts, AccountKindMap } from '@nostro-labs/nostro'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { COMMON, UsageError, date, flag, positionals, string, tenant } from '../args.js'
+import { COMMON, UsageError, date, flag, positionals, string, strings, tenant } from '../args.js'
 import type { Command } from '../command.js'
 import { COMMON_HELP, withStore } from '../command.js'
 import { json, table, write } from '../io.js'
@@ -119,8 +122,8 @@ function refuseConsolidatedWithEntity(entityId: string | undefined, consolidated
 
 export const report: Command = {
   name: 'report',
-  summary: 'Trial balance, account ledger, balance sheet, income statement, aging, intercompany, changes, and gains',
-  usage: '<trial-balance|ledger|balance-sheet|income|aging|intercompany|changes|gains> [options]',
+  summary: 'Trial balance, account ledger, balance sheet, income statement, aging, intercompany, changes, gains, and holdings',
+  usage: '<trial-balance|ledger|balance-sheet|income|aging|intercompany|changes|gains|holdings> [options]',
   help: `Run accounting reports.
 
 Subcommands:
@@ -132,9 +135,10 @@ Subcommands:
   intercompany         Balances between entities of the tenant, as of --as-of
   changes              Journal entries that changed the report between two --known-at snapshots
   gains                Realised gains and open lots for a period (--from and --to)
+  holdings             Wallet holdings: quantity, cost, closing price, market value and unrealised gain
 
 Options:
-  --as-of <date>       Balance as of this instant (trial-balance, balance-sheet, aging, intercompany, changes)
+  --as-of <date>       Balance as of this instant (trial-balance, balance-sheet, aging, intercompany, changes, holdings)
   --known-at <date>    Reproduce the report as it was known at this instant (all reports)
   --known-at-before <date>  Earlier snapshot boundary for the changes report
   --account <code>     Account code (ledger, gains)
@@ -145,15 +149,20 @@ Options:
   --from <date>        Period start, inclusive (ledger, income, gains)
   --to <date>          Period end, exclusive (ledger, income, gains)
   --buckets <n,n,...>  Aging bucket boundaries, comma-separated (default 30,60,90)
-  --method <fifo|lifo> gains: lot matching method (default fifo); anything else is refused
-  --opening-costs <file.json>  gains: what each opening balance cost, as
-                       {"<wallet G...>": {"<asset id>": "<cost>"}}, in the reporting asset
-  --reporting-asset <id>  gains: the currency of valuations and opening costs (default: the valuations', else USD)
+  --method <fifo|lifo> gains and holdings: lot matching method (default fifo); anything else is refused
+  --price <asset>=<decimal>  holdings: closing price per unit, in the reporting asset; repeat for
+                        each asset (or comma-separate them). Assets are full ids, e.g.
+                        --price native=0.2512. The reporting asset itself is always 1.
+  --all                holdings: include wallets whose balance is zero
+  --opening-costs <file.json>  gains and holdings: what each opening balance cost, as
+                        {"<wallet G...>": {"<asset id>": "<cost>"}}, in the reporting asset
+  --reporting-asset <id>  gains and holdings: the currency of valuations, opening costs and prices
+                        (default: the valuations', else USD)
   --kinds <file.json>  balance-sheet, income: the kind of each account code with no standard
-                       prefix, as {"2100-unapplied": "liability", "6100-fees": "expense"}.
-                       Kinds: asset, liability, equity, income, expense. A code with no prefix
-                       and no kind is refused (exit 1), listing every such code.
-  --csv                Output aging report as CSV (full asset ids)
+                        prefix, as {"2100-unapplied": "liability", "6100-fees": "expense"}.
+                        Kinds: asset, liability, equity, income, expense. A code with no prefix
+                        and no kind is refused (exit 1), listing every such code.
+  --csv                Output aging or holdings report as CSV (full asset ids)
 
 Amounts in --json are decimal strings with the asset's full precision. Assets are
 shown as CODE:ISSUER (shortened in text, full in CSV and JSON), so two issuers of
@@ -173,6 +182,8 @@ ${COMMON_HELP}`,
     to: { type: 'string' },
     buckets: { type: 'string' },
     method: { type: 'string' },
+    price: { type: 'string', multiple: true },
+    all: { type: 'boolean' },
     'opening-costs': { type: 'string' },
     kinds: { type: 'string' },
     'reporting-asset': { type: 'string' },
@@ -703,6 +714,128 @@ ${COMMON_HELP}`,
       })
     }
 
-    throw new UsageError(`Unknown report type ${JSON.stringify(sub)}. Use trial-balance, ledger, balance-sheet, income, aging, intercompany, changes or gains.`)
+    if (sub === 'holdings') {
+      const asOf = date(args, 'as-of')
+      const prices = strings(args, 'price')
+      const all = flag(args, 'all')
+      const isCsv = flag(args, 'csv')
+      const methodArg = string(args, 'method') ?? 'fifo'
+      if (!isCostBasisMethod(methodArg)) {
+        throw new UsageError(`--method must be ${COST_BASIS_METHODS.join(' or ')}, not ${JSON.stringify(methodArg)}.`)
+      }
+      const method: CostBasisMethod = methodArg
+      const reportingArg = string(args, 'reporting-asset')
+      const reportingAsset = reportingArg === undefined ? undefined : (reportingArg === 'native' || reportingArg.includes(':') ? parseAsset(reportingArg) : reportingArg) as AssetId
+      const costsFile = string(args, 'opening-costs')
+      const openingCosts = costsFile === undefined ? undefined : await readOpeningCosts(resolve(io.cwd, costsFile), reportingAsset ?? ('USD' as AssetId))
+      return withStore(args, io, async (store) => {
+        const report = await holdings({
+          store,
+          tenantId,
+          method,
+          prices,
+          all,
+          ...(asOf !== undefined ? { asOf } : {}),
+          ...(knownAt !== undefined ? { knownAt } : {}),
+          ...entity,
+          ...(reportingAsset !== undefined ? { reportingAsset } : {}),
+          ...(openingCosts !== undefined ? { openingCosts } : {}),
+        })
+        if (isJson) {
+          await write(io.stdout, json(holdingsJson(report)))
+        } else if (isCsv) {
+          const j = holdingsJson(report)
+          const columns = ['row_type', 'entity', 'account', 'asset', 'quantity', 'cost', 'price', 'market_value', 'unrealised_gain', 'unknown_cost_units', 'lot_quantity', 'lot_mismatch', 'incomplete_reasons']
+          await write(io.stdout, journalCsvRow(columns.map((c) => journalCsvCell(c))))
+          const line = (
+            rowType: string,
+            r: {
+              entity?: string | null
+              account?: string
+              asset: string
+              quantity: string
+              cost: string
+              price: string | null
+              marketValue: string | null
+              unrealisedGain: string | null
+              unknownCostUnits: string
+              lotQuantity: string
+              lotMismatch: boolean
+            },
+            reasons = '',
+          ) =>
+            journalCsvRow([
+              rowType,
+              r.entity ?? null,
+              r.account ?? null,
+              r.asset === '' ? null : r.asset,
+              r.quantity,
+              r.cost,
+              r.price,
+              r.marketValue,
+              r.unrealisedGain,
+              r.unknownCostUnits,
+              r.lotQuantity,
+              String(r.lotMismatch),
+              reasons === '' ? null : reasons,
+            ].map((c) => journalCsvCell(c, true)))
+          for (const r of j.rows) await write(io.stdout, line('holding', r))
+          for (const t of j.assetTotals) await write(io.stdout, line('asset_total', t))
+          await write(io.stdout, line('grand_total', {
+            asset: '',
+            quantity: '',
+            cost: j.grandTotal.cost,
+            price: null,
+            marketValue: j.grandTotal.marketValue,
+            unrealisedGain: j.grandTotal.unrealisedGain,
+            unknownCostUnits: '',
+            lotQuantity: '',
+            lotMismatch: !j.grandTotal.complete,
+          }, j.grandTotal.incompleteReasons.join('; ')))
+        } else {
+          const j = holdingsJson(report)
+          await write(io.stdout, `\nHoldings${asOf !== undefined ? ` as of ${asOf.toISOString().slice(0, 10)}` : ''} (${report.method.toUpperCase()}) → ${report.reportingAsset}\n`)
+          if (j.rows.length === 0) {
+            await write(io.stdout, '\nNo holdings.\n')
+          } else {
+            const dash = (v: string | null) => v ?? '—'
+            const rows: string[][] = [['Entity', 'Wallet', 'Asset', 'Quantity', 'Cost', 'Price', 'Market value', 'Unrealised gain', 'Flags']]
+            for (const [i, r] of report.rows.entries()) {
+              const jr = j.rows[i]!
+              const flags: string[] = []
+              if (r.unknownCostUnits !== 0n) flags.push(`unknown cost ${jr.unknownCostUnits}`)
+              if (r.lotMismatch) flags.push('lots ≠ journal')
+              rows.push([
+                r.entity ?? '—',
+                shortAccount(r.account),
+                shortAsset(r.asset),
+                jr.quantity,
+                jr.cost,
+                dash(jr.price),
+                dash(jr.marketValue),
+                dash(jr.unrealisedGain),
+                flags.join('; '),
+              ])
+            }
+            await write(io.stdout, table(rows))
+            await write(io.stdout, `\n=== ASSET TOTALS ===\n`)
+            const totals: string[][] = [['Asset', 'Quantity', 'Cost', 'Price', 'Market value', 'Unrealised gain']]
+            for (const [i, t] of report.assetTotals.entries()) {
+              const jt = j.assetTotals[i]!
+              totals.push([shortAsset(t.asset), jt.quantity, jt.cost, dash(jt.price), dash(jt.marketValue), dash(jt.unrealisedGain)])
+            }
+            await write(io.stdout, table(totals))
+            await write(io.stdout, `\n=== GRAND TOTAL (${report.grandTotal.reportingAsset}) ===\n`)
+            await write(io.stdout, `Cost: ${j.grandTotal.cost}  Market value: ${dash(j.grandTotal.marketValue)}  Unrealised gain: ${dash(j.grandTotal.unrealisedGain)}\n`)
+            if (!report.grandTotal.complete) {
+              await write(io.stdout, `Incomplete: ${report.grandTotal.incompleteReasons.join('; ')}\n`)
+            }
+          }
+        }
+        return 0
+      })
+    }
+
+    throw new UsageError(`Unknown report type ${JSON.stringify(sub)}. Use trial-balance, ledger, balance-sheet, income, aging, intercompany, changes, gains or holdings.`)
   },
 }

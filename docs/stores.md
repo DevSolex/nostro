@@ -37,10 +37,10 @@ tenant's close state via `lockJournalPeriod()`.
 
 A SQL store must provide this with locks, not with its default isolation level:
 
-- PostgreSQL uses `SELECT … FOR UPDATE` on the row (creating a cursor row first if it does not exist,
-  so the lock has something to hold) and `pg_advisory_xact_lock` where there is no row to lock, such
-  as the journal period and per-tenant event ordering. Its usual `READ COMMITTED` is enough once the
-  read is locked; statements after a lock see what the lock waited for.
+- PostgreSQL takes one transaction-scoped advisory lock per tenant as the first tenant-scoped
+  `StoreTx` read or write, before any row is read `FOR UPDATE` or inserted. The same tenant lock
+  covers rows and event ordering, so writers do not mix lock kinds in opposite orders. The
+  deadlock-retry wrapper remains for transactions that touch more than one tenant.
 - SQLite takes `BEGIN IMMEDIATE` for every transaction, so all writes in one database file are
   serializable and a read-then-write is safe. One `SqliteStore` instance per file per process.
 - `MemoryStore` holds the equivalent per-key gates in code.
@@ -63,6 +63,9 @@ positions are ordinary cursors (`eventCursorKey`), delivery attempts live in a s
 table, and a rewind compares and sets the position in the same transaction as its audit record.
 Pruning an old prefix records its high-water mark atomically and refuses a rewind into missing
 history. See [webhooks.md](./webhooks.md) for delivery.
+
+When the tenant lock is held, movement, expectation, exception and journal rows receive store-assigned
+`seq` values in that same locked order, so `afterSeq` pages cannot miss a row that commits later.
 
 ## Shared rules
 
