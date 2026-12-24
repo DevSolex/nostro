@@ -15,7 +15,7 @@ import type { CursorKey, Json, Movement, NewMovement } from '../model/index.js'
 import type { MovementConflict, Store } from '../store/index.js'
 import type { MovementSource } from './source.js'
 import { sourceRecordDigest } from './source-records.js'
-import { NETWORK_PASSPHRASES } from '../matching/payment-request.js'
+import { NETWORK_PASSPHRASES } from '../money/asset.js'
 
 export interface SyncOptions {
   readonly store: Store

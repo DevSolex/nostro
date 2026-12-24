@@ -162,10 +162,6 @@ function expectationOf(raw: DecisionCandidateJson['expectation']): Expectation {
     ...rest,
     tenantId,
     amount: moneyFromJson(amount, asset),
-    counterAmount:
-      raw.counterAmount != null && raw.counterAsset != null
-        ? Money.parse(raw.counterAmount, raw.counterAsset)
-        : null,
     muxedId: muxedId === null ? null : BigInt(muxedId),
     memo: memoOf(memo),
     payers: [...payers],

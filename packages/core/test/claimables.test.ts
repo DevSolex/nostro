@@ -92,7 +92,7 @@ describe('claimable origin matching (#179) and waiting balances (#180)', () => {
     const timeLeaf = fc.integer({ min: 1, max: 10 }).map((days): ClaimablePredicate => ({
       abs_before: new Date(t0 + days * 86_400_000).toISOString(),
     }))
-    const predArb: fc.Arbitrary<ClaimablePredicate> = fc.letrec((tie) => ({
+    const predArb: fc.Arbitrary<ClaimablePredicate> = fc.letrec<{ tree: ClaimablePredicate }>((tie) => ({
       tree: fc.oneof(
         { depthSize: 'small', withCrossShrink: true },
         fc.constant<ClaimablePredicate>({ unconditional: true }),

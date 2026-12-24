@@ -860,6 +860,16 @@ export function buildOpenApi() {
             ...errors,
           },
         },
+        post: {
+          operationId: 'createWalletLimit',
+          summary: 'Create or update a wallet balance limit for an account and asset',
+          requestBody: { required: true, content: { 'application/json': { schema: walletLimitBody } } },
+          responses: {
+            '200': ok('WalletLimit'),
+            '422': problem('Invalid asset or limit amount (`invalid_expectation`).'),
+            ...errors,
+          },
+        },
         delete: {
           operationId: 'removeWalletLimit',
           summary: 'Remove a wallet balance limit',

@@ -620,8 +620,6 @@ export const components = {
     kind: { enum: [...MOVEMENT_KINDS] },
     amount,
     asset: str,
-    counterAmount: nullable(amount),
-    counterAsset: nullable(str),
     counterparty: nullable(str),
     muxedId: nullable({ type: 'string', pattern: UINT64 }),
     memo: nullable(ref('Memo')),
@@ -634,6 +632,9 @@ export const components = {
     disposition: { enum: [...DISPOSITIONS] },
     ignoredReason: nullable(str),
     createdAt: time,
+  }, {
+    counterAmount: nullable(amount),
+    counterAsset: nullable(str),
   }),
   Expectation: record({
     id: str,

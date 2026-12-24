@@ -94,6 +94,8 @@ export interface Page<T> {
   readonly records: readonly T[]
   /** The paging token of the last record, or `null` for an empty page. */
   readonly lastCursor: string | null
+  /** The ledger the page was read as of, when Horizon reports it. */
+  readonly latestLedger: number | null
 }
 
 /** A single resource, and the ledger its state is as of, when the server says. */

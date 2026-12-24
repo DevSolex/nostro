@@ -18,6 +18,8 @@ import type { OutboxEvent, Store, StoreReader } from '../store/index.js'
 import { sumAmounts } from '../store/index.js'
 import type { AttestOptions, BalanceCheck } from './balances.js'
 import { attestBalances } from './balances.js'
+import { cashAccount } from '../journal/chart.js'
+import { chartForPosting } from '../journal/post.js'
 import type { MovementRecords } from './movement.js'
 import { checkMovement } from './movement.js'
 import type { Finding } from './types.js'
@@ -337,6 +339,20 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
   const sums = new Map<string, { like: Money; debits: bigint; credits: bigint }>()
   const accrualMode = await store.accrualGetMode(tenantId)
   const accruals = new Map<string, Map<string, { amount: bigint; entryId: string }>>()
+
+  // Opening entries have no movement, but are legitimate when they agree with
+  // the stored account_openings record (#203).
+  const { chart } = await chartForPosting(store, tenantId)
+  const openings = await store.listAccountOpenings({ tenantId })
+  const expectedOpenings = new Map<string, Map<string, bigint>>()
+  for (const opening of openings) {
+    const cash = cashAccount(chart.cash, opening.network, opening.account)
+    const amounts = new Map<string, bigint>()
+    for (const balance of opening.balances) {
+      amounts.set(`${balance.amount.asset}/${balance.amount.decimals}`, balance.amount.raw)
+    }
+    expectedOpenings.set(cash, amounts)
+  }
   let entries = 0
   for (let afterSeq: number | undefined; ; ) {
     if (options.signal?.aborted === true) break
@@ -360,6 +376,38 @@ export async function doctor(options: DoctorOptions): Promise<DoctorReport> {
           byRoleAsset.set(key, current)
         }
         accruals.set(entry.expectationId, byRoleAsset)
+      }
+      if (entry.kind === 'opening' && entry.movementId === null) {
+        for (const line of entry.lines) {
+          if (line.role !== 'cash') continue
+          const key = `${line.amount.asset}/${line.amount.decimals}`
+          const expected = expectedOpenings.get(line.account)?.get(key)
+          if (line.side !== 'debit' || expected === undefined || expected !== line.amount.raw) {
+            findings.push({
+              invariant: 'I2',
+              severity: 'error',
+              code: 'opening_mismatch',
+              detail: `opening entry ${entry.id} cash line ${line.account} does not match stored account_openings`,
+              movementId: null,
+              entryId: entry.id,
+              account: line.account,
+              asset: line.amount.asset,
+            })
+          }
+        }
+        const unbalanced = tally(entry, sums)
+        if (unbalanced.length > 0 && !reported.has(`journal_unbalanced ${entry.id}`)) {
+          findings.push({
+            invariant: 'I3',
+            severity: 'error',
+            code: 'journal_unbalanced',
+            detail: `entry ${entry.id} does not balance in ${unbalanced.join(', ')}`,
+            movementId: null,
+            entryId: entry.id,
+            account: null,
+          })
+        }
+        continue
       }
       if (entry.movementId === null || entry.kind === 'manual') {
         for (const line of entry.lines) {
